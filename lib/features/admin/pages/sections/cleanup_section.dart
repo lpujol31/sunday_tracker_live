@@ -70,6 +70,8 @@ class _CleanupSectionState extends State<CleanupSection> {
   int _orphanRides = 0;
   // Suivis écartés du lot parce qu'ils émettent encore (cf. _kLiveGrace).
   int _liveProtected = 0;
+  // Suivis encore actifs que l'admin a explicitement fait entrer dans le lot.
+  int _liveForced = 0;
   double _estimatedMb = 0;
   final List<_PreviewRow> _previewRows = [];
 
@@ -137,9 +139,11 @@ class _CleanupSectionState extends State<CleanupSection> {
   }
 
   // ── Analyse ────────────────────────────────────────────────────────────────
-  Future<void> _analyze() async {
+  /// [includeLive] lève le garde-fou [_kLiveGrace] pour cette analyse seulement :
+  /// un nouveau clic sur « Analyser » le rétablit.
+  Future<void> _analyze({bool includeLive = false}) async {
     setState(() {
-      _analyzing = true; _analyzed = false; _error = null;
+      _analyzing = true; _analyzed = false; _error = null; _liveForced = 0;
       _ghostDetails.clear(); _orphanStoragePaths.clear();
       _orphanPositionSessionIds.clear(); _liveProtected = 0;
     });
@@ -214,8 +218,10 @@ class _CleanupSectionState extends State<CleanupSection> {
           ? <String>{}
           : await _sessionsWithRecentPosition(
               supabase, candidateIds, now.subtract(_kLiveGrace));
-      ghostInProgressList.removeWhere((s) => liveIds.contains(s['id']));
-      ghostPausedList.removeWhere((s) => liveIds.contains(s['id']));
+      if (!includeLive) {
+        ghostInProgressList.removeWhere((s) => liveIds.contains(s['id']));
+        ghostPausedList.removeWhere((s) => liveIds.contains(s['id']));
+      }
 
       final allGhosts = [...ghostInProgressList, ...ghostPausedList];
 
@@ -279,7 +285,8 @@ class _CleanupSectionState extends State<CleanupSection> {
       setState(() {
         _orphanPositions = orphanCount;
         _ghostSessions = allGhosts.length;
-        _liveProtected = liveIds.length;
+        _liveProtected = includeLive ? 0 : liveIds.length;
+        _liveForced = includeLive ? liveIds.length : 0;
         _orphanRides = deadRideSessionIds.length;
         _orphanStorageFiles = orphanStoragePaths.length;
         _orphanStorageMb = orphanStorageBytes / (1024 * 1024);
@@ -328,6 +335,7 @@ class _CleanupSectionState extends State<CleanupSection> {
         // À seuil 0, un tracking encore actif entre dans le lot : l'admin doit
         // le voir sur l'écran de confirmation, pas le découvrir après coup.
         includesLive: _thresholdInProgressHours == 0 || _thresholdPausedDays == 0,
+        liveForced: _liveForced,
       ),
     );
     if (confirmed != true) return;
@@ -418,7 +426,7 @@ class _CleanupSectionState extends State<CleanupSection> {
 
       setState(() {
         _orphanPositions = 0; _ghostSessions = 0; _orphanRides = 0; _estimatedMb = 0;
-        _orphanStorageFiles = 0; _orphanStorageMb = 0; _liveProtected = 0;
+        _orphanStorageFiles = 0; _orphanStorageMb = 0; _liveProtected = 0; _liveForced = 0;
         _previewRows.clear(); _ghostDetails.clear(); _orphanRideSessionIds.clear();
         _orphanPositionSessionIds.clear();
         _orphanStoragePaths.clear(); _analyzed = false;
@@ -679,7 +687,7 @@ class _CleanupSectionState extends State<CleanupSection> {
 
           // Suivis actifs écartés : sans ce retour, l'admin croirait à une
           // détection défaillante alors que le garde-fou a fait son travail.
-          if (_liveProtected > 0) ...[
+          if (_liveProtected > 0 || _liveForced > 0) ...[
             const SizedBox(height: 16),
             Container(
               width: double.infinity,
@@ -691,10 +699,26 @@ class _CleanupSectionState extends State<CleanupSection> {
                 const Icon(Icons.podcasts, color: AdminColors.warning, size: 16),
                 const SizedBox(width: 8),
                 Expanded(child: Text(
-                  '$_liveProtected suivi(s) actif(s) écarté(s) — position reçue il y a '
-                  'moins de ${_kLiveGrace.inMinutes} min. Non compté, non supprimé.',
+                  _liveForced > 0
+                      ? '$_liveForced suivi(s) actif(s) inclus dans la purge — position reçue '
+                        'il y a moins de ${_kLiveGrace.inMinutes} min.'
+                      : '$_liveProtected suivi(s) actif(s) écarté(s) — position reçue il y a '
+                        'moins de ${_kLiveGrace.inMinutes} min. Non compté, non supprimé.',
                   style: const TextStyle(color: AdminColors.warning, fontSize: 13),
                 )),
+                const SizedBox(width: 12),
+                OutlinedButton(
+                  onPressed: (_analyzing || _purging)
+                      ? null
+                      : () => _analyze(includeLive: _liveForced == 0),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AdminColors.warning,
+                    side: const BorderSide(color: AdminColors.warning),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                  child: Text(_liveForced > 0 ? 'Les écarter à nouveau' : 'Inclure quand même',
+                      style: const TextStyle(fontSize: 13)),
+                ),
               ]),
             ),
           ],
@@ -1084,7 +1108,9 @@ class _MetricCard extends StatelessWidget {
 class _ConfirmDialog extends StatelessWidget {
   final int total;
   final bool includesLive;
-  const _ConfirmDialog({required this.total, this.includesLive = false});
+  /// Suivis actifs inclus de force dans le lot.
+  final int liveForced;
+  const _ConfirmDialog({required this.total, this.includesLive = false, this.liveForced = 0});
 
   @override
   Widget build(BuildContext context) {
@@ -1107,20 +1133,24 @@ class _ConfirmDialog extends StatelessWidget {
             const TextSpan(text: ' seront traités : sessions/positions orphelines et photos Storage supprimées définitivement, rides à safetySessionId orphelin réparés (conservés).\n\nLes suppressions sont irréversibles.'),
           ],
         )),
-        if (includesLive) ...[
+        if (includesLive || liveForced > 0) ...[
           const SizedBox(height: 14),
           Container(
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(color: AdminColors.warningDim,
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: AdminColors.warning, width: 0.5)),
-            child: const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Icon(Icons.podcasts, color: AdminColors.warning, size: 15),
-              SizedBox(width: 8),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Icon(Icons.podcasts, color: AdminColors.warning, size: 15),
+              const SizedBox(width: 8),
               Expanded(child: Text(
-                'Seuil à 0 : un suivi encore actif entre dans le lot. La sortie en cours '
-                'perdrait son partage live et ses positions GPS déjà enregistrées.',
-                style: TextStyle(color: AdminColors.warning, fontSize: 12, height: 1.4),
+                liveForced > 0
+                    ? '$liveForced suivi(s) actif(s) il y a moins de 30 min seront supprimés. Si une '
+                      'sortie tourne encore, elle perdra son partage live et ses positions GPS déjà '
+                      'enregistrées : arrête-la d\'abord sur le téléphone.'
+                    : 'Seuil à 0 : un suivi encore actif entre dans le lot. La sortie en cours '
+                      'perdrait son partage live et ses positions GPS déjà enregistrées.',
+                style: const TextStyle(color: AdminColors.warning, fontSize: 12, height: 1.4),
               )),
             ]),
           ),

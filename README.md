@@ -34,6 +34,13 @@ https://console.firebase.google.com/project/sunday-tracker-live/overview
 https://sunday-tracker-live.web.app
 https://sunday-tracker-live.web.app/?code=coyj4tos
 
+### Liens
+- Lien permanent d'un compte (direct + historique) : `/?u=<email>`, et `&sortie=<id>` pour une sortie précise
+- Lien d'une seule sortie : `/?code=<share_code>`
+
+Le lien permanent est défini dans la table Supabase `share_links`
+(cf. `sunday_tracker/supabase/migrations/2026-12-29_lien_permanent.sql`).
+
 ## Backlog
 ### BUGS
 03/06/2026

@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'dart:html' as html;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -14,6 +15,7 @@ import 'package:intl/intl.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'ride_stats.dart';
+import 'shared_rides.dart';
 import 'stats_section.dart';
 import 'waypoint_kind.dart';
 
@@ -274,6 +276,7 @@ class _LivePageState extends State<LivePage> {
   MapController mapController = MapController();
   int _mapStyleIndex = 0;
   bool _initialCameraDone = false;
+  int _cameraRetries = 0;
   bool _mapReady = false;
 
   /// Zoom de la vue d'ouverture et du bouton « recentrer ».
@@ -286,6 +289,32 @@ class _LivePageState extends State<LivePage> {
   int refreshIntervalSeconds = 30;
 
   final shareCode = Uri.base.queryParameters['code'];
+
+  // ── Lien permanent (?u=<email>) ──
+  /// Compte dont on consulte les sorties ; null sur un ancien lien ?code=, qui
+  /// ne montre qu'une sortie. Un « + » d'adresse email non encodé arrive ici en
+  /// espace : on le rétablit.
+  final String? _profileSlug = _readProfileSlug();
+  static String? _readProfileSlug() {
+    final raw = Uri.base.queryParameters['u']?.trim().toLowerCase().replaceAll(' ', '+');
+    return raw == null || raw.isEmpty ? null : raw;
+  }
+
+  /// Paramètre d'URL de la sortie choisie dans l'historique.
+  static const _rideParam = 'sortie';
+
+  SharedHistory _history = const SharedHistory();
+  /// Sortie demandée, et sortie réellement à l'écran : elles diffèrent le temps
+  /// d'un chargement.
+  String? _selectedRideId;
+  String? _displayedRideId;
+  bool _rideListOpen = false;
+  /// Guette le départ (ou la fin) d'un direct, même en consultant l'historique.
+  Timer? _livePollTimer;
+
+  bool get _isSwitchingRide => _selectedRideId != _displayedRideId;
+  bool get _hasOtherLiveRide =>
+      _history.liveId != null && _history.liveId != _selectedRideId;
 
   List<Map<String, dynamic>> _checkpoints = [];
   /// Onglet affiché par le volet desktop.
@@ -328,6 +357,15 @@ class _LivePageState extends State<LivePage> {
     loadAppVersion();
     loadLastPosition();
     startAutoRefresh();
+    _startTicker();
+    if (_profileSlug != null) {
+      HardwareKeyboard.instance.addHandler(_onKey);
+      _livePollTimer = Timer.periodic(const Duration(seconds: 60), (_) => _checkLiveRide());
+    }
+  }
+
+  void _startTicker() {
+    _tickerTimer?.cancel();
     _tickerTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (lastUpdate != null) setState(() { _sinceLastUpdate = DateTime.now().difference(lastUpdate!); });
     });
@@ -337,6 +375,8 @@ class _LivePageState extends State<LivePage> {
   void dispose() {
     refreshTimer?.cancel();
     _tickerTimer?.cancel();
+    _livePollTimer?.cancel();
+    HardwareKeyboard.instance.removeHandler(_onKey);
     _refreshMenuEntry?.remove();
     _refreshMenuEntry = null;
     super.dispose();
@@ -881,9 +921,24 @@ class _LivePageState extends State<LivePage> {
   /// exactement le cadrage du bouton « recentrer ». Ce qu'on veut voir en
   /// arrivant sur un live, c'est où en est la sortie — pas la forme de tout le
   /// parcours, qui reste à un clic sur « cadrer le tracé ».
+  ///
+  /// Exception : une sortie passée ouverte par le lien permanent. Là, c'est
+  /// justement le parcours entier qu'on vient revoir.
   void _applyInitialCamera() {
     if (!_mapReady || _initialCameraDone) return;
     if (latitude == null || longitude == null) return;
+    if (_profileSlug != null && _isFinished) {
+      // Carte pas encore dimensionnée : on réessaie, sans boucler indéfiniment.
+      if (_fitBounds(tracePoints) || ++_cameraRetries > 60) {
+        _initialCameraDone = true;
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _applyInitialCamera();
+        });
+        WidgetsBinding.instance.scheduleFrame();
+      }
+      return;
+    }
     if (_moveTo(LatLng(latitude!, longitude!), _kDefaultZoom)) {
       _initialCameraDone = true;
     } else {
@@ -966,34 +1021,138 @@ class _LivePageState extends State<LivePage> {
   /// Ponctuel par nature, donc une retentative courte l'absorbe presque
   /// toujours. On ne l'active que sur le chargement initial : pour un poll de
   /// fond, l'échéance suivante joue déjà ce rôle.
-  Future<dynamic> _fetchLiveSession({required bool allowRetry}) async {
+  Future<dynamic> _rpc(String name, Map<String, dynamic> params, {required bool allowRetry}) async {
     final supabase = Supabase.instance.client;
-    final params = {'p_share_code': shareCode!};
     try {
-      return await supabase.rpc('get_live_session', params: params);
+      return await supabase.rpc(name, params: params);
     } catch (_) {
       if (!allowRetry) rethrow;
       await Future.delayed(const Duration(seconds: 2));
-      return await supabase.rpc('get_live_session', params: params);
+      return await supabase.rpc(name, params: params);
     }
   }
 
+  Future<dynamic> _fetchLiveSession({required bool allowRetry}) => _profileSlug == null
+      ? _rpc('get_live_session', {'p_share_code': shareCode!}, allowRetry: allowRetry)
+      : _rpc('get_shared_ride', {'p_slug': _profileSlug, 'p_session_id': _selectedRideId},
+          allowRetry: allowRetry);
+
+  /// Historique du compte, ou null si le lien permanent n'existe pas.
+  Future<SharedHistory?> _fetchHistory({bool allowRetry = false}) async {
+    final result = await _rpc('get_shared_rides', {'p_slug': _profileSlug}, allowRetry: allowRetry);
+    return result == null
+        ? null
+        : SharedHistory.fromJson(Map<String, dynamic>.from(result as Map));
+  }
+
+  /// Un direct a-t-il démarré ou pris fin ? La liste n'est rechargée que dans ce
+  /// cas. Silencieux : un échec réseau sera rattrapé à la minute suivante.
+  Future<void> _checkLiveRide() async {
+    if (_displayedRideId == null) return; // premier chargement pas encore abouti
+    try {
+      final liveId = await _rpc('get_shared_live_id', {'p_slug': _profileSlug}, allowRetry: false);
+      if (!mounted || liveId == _history.liveId) return;
+      final history = await _fetchHistory();
+      if (!mounted || history == null) return;
+      setState(() => _history = history);
+    } catch (_) {}
+  }
+
+  /// Affiche une autre sortie de l'historique. L'ancienne reste à l'écran tant
+  /// que la nouvelle n'est pas chargée.
+  void _selectRide(String id) {
+    if (id == _selectedRideId) return;
+    setState(() => _selectedRideId = id);
+    loadLastPosition();
+  }
+
+  /// La sortie demandée n'a pas pu être chargée : on reste sur celle affichée.
+  void _abortRideSwitch() {
+    setState(() { _selectedRideId = _displayedRideId; isRefreshing = false; });
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+      content: Text('Impossible de charger cette sortie'),
+      behavior: SnackBarBehavior.floating,
+      duration: Duration(seconds: 3),
+    ));
+  }
+
+  /// La sortie choisie vient d'arriver : on repart d'une vue neuve et on aligne
+  /// l'URL. Sur le direct, l'URL redevient le lien permanent nu.
+  void _onRideSwitched() {
+    _displayedRideId = _selectedRideId;
+    _previousRideStatus = null;
+    _initialCameraDone = false;
+    _cameraRetries = 0;
+    _highlightedCheckpoint = null;
+    _highlightedEndpoint = null;
+    try {
+      final uri = Uri.parse(html.window.location.href);
+      final params = Map<String, String>.from(uri.queryParameters)..remove(_rideParam);
+      if (_selectedRideId != _history.liveId) params[_rideParam] = _selectedRideId!;
+      final url = uri.replace(queryParameters: params).toString().replaceAll('%40', '@');
+      html.window.history.replaceState(html.window.history.state, '', url);
+    } catch (_) {}
+  }
+
+  /// Flèches du clavier : sortie précédente / suivante. Ignorées quand une
+  /// feuille ou la galerie photo est ouverte par-dessus la page.
+  bool _onKey(KeyEvent event) {
+    if (event is! KeyDownEvent || !(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    final target = event.logicalKey == LogicalKeyboardKey.arrowLeft
+        ? _history.olderThan(_selectedRideId)
+        : event.logicalKey == LogicalKeyboardKey.arrowRight
+            ? _history.newerThan(_selectedRideId)
+            : null;
+    if (target == null) return false;
+    _selectRide(target);
+    return true;
+  }
+
   Future<void> loadLastPosition({bool manual = false}) async {
-    if (shareCode == null) {
+    if (shareCode == null && _profileSlug == null) {
       setState(() { errorMessage = 'missing_code'; isLoading = false; });
       return;
     }
     final isInitialLoad = tracePositions.isEmpty;
     if (!isLoading) setState(() => isRefreshing = true);
+    String? requestedId = _selectedRideId;
     try {
-      final result = await _fetchLiveSession(allowRetry: isInitialLoad);
-      if (!mounted) return;
+      if (_profileSlug != null && requestedId == null) {
+        final history = await _fetchHistory(allowRetry: true);
+        // Un autre chargement a pu aboutir entre-temps (poll de fond).
+        if (!mounted || _selectedRideId != null) return;
+        final id = history?.initialId(Uri.base.queryParameters[_rideParam]);
+        if (id == null) {
+          setState(() {
+            errorMessage = history == null ? 'unknown_profile' : 'no_rides';
+            isLoading = false;
+            isRefreshing = false;
+          });
+          return;
+        }
+        _history = history!;
+        requestedId = _selectedRideId = id;
+      }
+      final result = await _fetchLiveSession(allowRetry: isInitialLoad || _isSwitchingRide);
+      // Réponse d'une sortie quittée entre-temps : elle ne doit rien écraser.
+      if (!mounted || requestedId != _selectedRideId) return;
+      final switched = _isSwitchingRide;
+      if (switched && _displayedRideId != null &&
+          ((result?['positions'] as List?) ?? const []).isEmpty) {
+        _abortRideSwitch();
+        return;
+      }
       if (result == null || result['session'] == null) {
         setState(() { errorMessage = 'missing_code'; isLoading = false; isRefreshing = false; });
         return;
       }
       final session = Map<String, dynamic>.from(result['session'] as Map);
       final newStatus = session['status'] ?? 'unknown';
+      if (switched && _displayedRideId != null) {
+        _onRideSwitched();
+      } else {
+        _displayedRideId = _selectedRideId;
+      }
       _checkStatusChange(newStatus);
       rideStatus = newStatus;
       final parsedPositions = ((result['positions'] as List?) ?? [])
@@ -1091,6 +1250,11 @@ class _LivePageState extends State<LivePage> {
         isLoading = false;
         isRefreshing = false;
       });
+      if (switched) {
+        // La sortie précédente avait pu couper (ou lancer) le suivi périodique.
+        _startTicker();
+        startAutoRefresh();
+      }
       _stopPollingIfFinished();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -1109,7 +1273,11 @@ class _LivePageState extends State<LivePage> {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Position mise à jour'), behavior: SnackBarBehavior.floating, duration: Duration(seconds: 2)));
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestedId != _selectedRideId) return;
+      if (_isSwitchingRide && _displayedRideId != null) {
+        _abortRideSwitch();
+        return;
+      }
       // On a déjà une carte, une trace et des stats à l'écran : un blip réseau
       // sur un poll de fond ne justifie pas de tout effacer. On garde
       // l'affichage, on teinte le bouton sync, et l'échéance suivante répare.
@@ -1886,6 +2054,10 @@ class _LivePageState extends State<LivePage> {
             ],
           ),
           const SizedBox(height: 4),
+          if (_profileSlug != null) ...[
+            _buildRideNavigator(onToggleList: _showRideListSheet),
+            const SizedBox(height: 8),
+          ],
           _buildMobilePositionCard(),
         ]),
       ),
@@ -2420,11 +2592,18 @@ class _LivePageState extends State<LivePage> {
     final isMissingCode = errorMessage == 'missing_code';
     final isNoPosition = errorMessage == 'Aucune position disponible';
     final isSystemError = errorMessage == 'system_error';
-    final IconData icon = isMissingCode ? Icons.link_off : isNoPosition ? Icons.location_off : Icons.cloud_off;
+    final isUnknownProfile = errorMessage == 'unknown_profile';
+    final isNoRides = errorMessage == 'no_rides';
+    final IconData icon = isMissingCode || isUnknownProfile ? Icons.link_off : isNoPosition ? Icons.location_off : Icons.cloud_off;
     final Color iconBg = isMissingCode ? const Color(0xFF2D2010) : isNoPosition ? const Color(0xFF1A2030) : const Color(0xFF2A1A1A);
     final Color iconColor = isMissingCode ? const Color(0xFFFACC15) : isNoPosition ? const Color(0xFF60A5FA) : const Color(0xFFF87171);
-    final String title = isMissingCode ? 'Lien de partage invalide' : isNoPosition ? 'Aucune position disponible' : 'Impossible de charger le ride';
-    final String subtitle = isMissingCode
+    final String title = isUnknownProfile ? 'Lien inconnu'
+        : isNoRides ? 'Aucune sortie pour le moment'
+        : isMissingCode ? 'Lien de partage invalide' : isNoPosition ? 'Aucune position disponible' : 'Impossible de charger le ride';
+    final String subtitle = isUnknownProfile
+        ? 'Aucun suivi n\'est associé à ce lien. Vérifie l\'adresse, ou demande un nouveau lien à la personne qui te l\'a envoyé.'
+        : isNoRides ? 'La prochaine sortie s\'affichera ici dès les premières positions reçues.'
+        : isMissingCode
         ? 'Ce lien ne contient pas de code de ride. Il a peut-être expiré, été mal copié, ou tu l\'as ouvert directement sans paramètre.'
         : isNoPosition ? 'Le ride existe mais aucune position GPS n\'a encore été enregistrée. Attends quelques secondes et rafraîchis la page.'
         : 'Une erreur s\'est produite lors de la connexion au serveur. Vérifie ta connexion internet et réessaie.';
@@ -3303,6 +3482,58 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
+  // ── Historique (lien permanent) ───────────────────────────────────────────
+
+  /// Barre de navigation entre sorties et, dessous, l'invitation à rejoindre le
+  /// direct quand on regarde autre chose.
+  Widget _buildRideNavigator({required VoidCallback onToggleList, bool listOpen = false}) {
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      RideNavigatorBar(
+        history: _history,
+        selectedId: _selectedRideId,
+        loading: _isSwitchingRide,
+        listOpen: listOpen,
+        onSelect: _selectRide,
+        onToggleList: onToggleList,
+      ),
+      if (_hasOtherLiveRide) ...[
+        const SizedBox(height: 8),
+        LiveRideBanner(onTap: () => _selectRide(_history.liveId!)),
+      ],
+    ]);
+  }
+
+  /// Desktop : la liste prend la place du volet de détails.
+  void _toggleRideList() => setState(() {
+    _rideListOpen = _panelCollapsed || !_rideListOpen;
+    _panelCollapsed = false;
+  });
+
+  /// Mobile : la liste s'ouvre dans une feuille, refermée au choix.
+  void _showRideListSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.7),
+            child: RideHistoryList(
+              history: _history,
+              selectedId: _selectedRideId,
+              onSelect: (id) {
+                Navigator.pop(sheetCtx);
+                _selectRide(id);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   // ── Build ──────────────────────────────────────────────────────────────────
 
   @override
@@ -3315,6 +3546,9 @@ class _LivePageState extends State<LivePage> {
     final isMobileLayout = screenSize.width < 900;
     final topPadding = MediaQuery.of(context).padding.top;
     final bottomPadding = MediaQuery.of(context).padding.bottom;
+    // Haut du volet desktop : sous la barre des sorties, et sous le bandeau
+    // « rejoindre le direct » quand il est là.
+    final panelTop = topPadding + 84 + (_hasOtherLiveRide ? 50 : 0);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -3349,23 +3583,39 @@ class _LivePageState extends State<LivePage> {
             ),
           // Desktop : volet flottant à droite, et sa poignée quand il est replié.
           if (!isMobileLayout) ...[
+            if (_profileSlug != null)
+              Positioned(
+                top: topPadding + 22,
+                right: 24,
+                width: _kPanelWidth,
+                child: _buildRideNavigator(onToggleList: _toggleRideList, listOpen: _rideListOpen),
+              ),
             AnimatedPositioned(
               duration: const Duration(milliseconds: 260),
               curve: Curves.easeInOut,
-              top: topPadding + 84,
+              top: panelTop,
               bottom: 28 + bottomPadding,
               right: _panelCollapsed ? -(_kPanelWidth + 30) : 24,
               width: _kPanelWidth,
               // Le volet s'arrête à la hauteur de son contenu, centré dans la
               // place disponible, et ne défile qu'au-delà.
               child: Center(
-                child: KeyedSubtree(key: _desktopPanelKey, child: _buildDesktopPanel()),
+                child: KeyedSubtree(
+                  key: _desktopPanelKey,
+                  child: _rideListOpen
+                      ? RideHistoryList(
+                          history: _history,
+                          selectedId: _selectedRideId,
+                          onSelect: _selectRide,
+                        )
+                      : _buildDesktopPanel(),
+                ),
               ),
             ),
             AnimatedPositioned(
               duration: const Duration(milliseconds: 260),
               curve: Curves.easeInOut,
-              top: topPadding + 84,
+              top: panelTop,
               right: _panelCollapsed ? 0 : -80,
               child: _buildPanelHandle(),
             ),
