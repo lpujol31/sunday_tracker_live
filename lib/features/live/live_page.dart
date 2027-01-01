@@ -2865,7 +2865,8 @@ class _LivePageState extends State<LivePage> {
       onTap: () => _showEndpointInfo('start'),
     ));
 
-    for (final entry in _shownJournal) {
+    final shown = _shownJournal.toList();
+    for (final entry in shown) {
       final cp = entry.waypoint, number = entry.number;
       // Un point porte son nom ; une pause, dont la nature ne dit rien au lecteur
       // du live (bouton ou détection), s'appelle « Pause ».
@@ -2888,14 +2889,17 @@ class _LivePageState extends State<LivePage> {
         label: named ? entry.detail! : _journalTitle(entry),
         detail: named ? null : entry.detail,
         time: _formatHms(entry.at),
-        distance: _distanceAtTime(entry.at),
+        // Sur un événement, une distance sans légende n'apprend rien.
+        distance: number == null ? null : _distanceAtTime(entry.at),
         isLast: isLast,
         onTap: cp == null || number == null ? null : () => _showCheckpointInfo(cp, number),
       ));
     }
 
     if (tracePositions.length > 1 || _isFinished) {
-      rows.add((isLast) => _buildMobileWaypointRow(
+      // L'arrivée ferme le journal ; la dernière position, elle, se range à son heure.
+      final rank = _isFinished ? shown.length : lastPositionRank(shown, lastUpdate);
+      rows.insert(1 + rank, (isLast) => _buildMobileWaypointRow(
         color: _isFinished ? LiveMetric.arrival.color : const Color(0xFFD946EF),
         badge: Icon(_isFinished ? LiveMetric.arrival.icon : Icons.my_location,
           color: Colors.white, size: 15),
@@ -2903,7 +2907,7 @@ class _LivePageState extends State<LivePage> {
         time: _formatHms(lastUpdate),
         // Le dernier point ferme le tracé : sa distance est le total de la
         // sortie, pas une valeur interpolée.
-        distance: _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
+        distance: _isFinished && _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
         isLast: isLast,
         onTap: () => _showEndpointInfo('end'),
       ));
@@ -3721,13 +3725,31 @@ class _LivePageState extends State<LivePage> {
       ),
     ));
 
-    for (final entry in shown) {
+    // L'arrivée ferme le journal ; la dernière position, elle, se range à son heure.
+    final endRank = !hasEndPoint ? -1
+        : _isFinished ? shown.length : lastPositionRank(shown, lastUpdate);
+    void addEnd() {
+      final endHighlighted = _highlightedEndpoint == 'end' || bothHighlighted;
+      widgets.add(KeyedSubtree(
+        key: endHighlighted && !bothHighlighted ? _highlightKey : null,
+        child: _buildTimelinePoint(
+          type: _isFinished ? 'end' : 'current',
+          label: _isFinished ? 'Arrivée' : 'Dernière position',
+          time: latestTime,
+          distance: _isFinished && _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
+          isLast: ++idx == total,
+          highlighted: endHighlighted,
+        ),
+      ));
+    }
+
+    for (final (rank, entry) in shown.indexed) {
+      if (rank == endRank) addEnd();
       final cp = entry.waypoint, number = entry.number;
       if (cp == null || number == null) {
         widgets.add(_buildTimelinePoint(
           type: 'event', event: entry, label: entry.title,
           time: entry.at, comment: entry.detail,
-          distance: _distanceAtTime(entry.at),
           isLast: ++idx == total,
         ));
         continue;
@@ -3750,20 +3772,7 @@ class _LivePageState extends State<LivePage> {
       ));
     }
 
-    if (hasEndPoint) {
-      final endHighlighted = _highlightedEndpoint == 'end' || bothHighlighted;
-      widgets.add(KeyedSubtree(
-        key: endHighlighted && !bothHighlighted ? _highlightKey : null,
-        child: _buildTimelinePoint(
-          type: _isFinished ? 'end' : 'current',
-          label: _isFinished ? 'Arrivée' : 'Dernière position',
-          time: latestTime,
-          distance: _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
-          isLast: true,
-          highlighted: endHighlighted,
-        ),
-      ));
-    }
+    if (endRank == shown.length) addEnd();
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min,
         children: [..._buildJournalFilters(), ...widgets]);

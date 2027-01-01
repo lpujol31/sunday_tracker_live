@@ -39,6 +39,15 @@ void main() {
     expect(journal.any((e) => '${e.detail}'.contains('SMS')), isFalse);
   });
 
+  test('dernière position rangée à son heure, pas toujours en bas', () {
+    final journal = liveJournalOf(checkpoints: const [], guardianLog: [
+      {'state': 'asking', 'askedAt': _utc(11, 31)},
+    ]);
+    expect(lastPositionRank(journal, DateTime(2027, 1, 1, 11, 29)), 0);
+    expect(lastPositionRank(journal, DateTime(2027, 1, 1, 11, 40).toUtc()), 1);
+    expect(lastPositionRank(journal, null), 1);
+  });
+
   test('une pause pendant la question ne confirme rien', () {
     final journal = liveJournalOf(checkpoints: const [], guardianLog: [
       {'state': 'answered', 'answer': 'paused', 'askedAt': _utc(11, 0), 'answeredAt': _utc(11, 2)},

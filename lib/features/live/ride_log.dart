@@ -32,6 +32,12 @@ List<JournalEntry> liveJournalOf({
   forFamily: true,
 );
 
+/// Rang de la dernière position dans [journal] pendant le direct : un événement
+/// peut lui être postérieur, le téléphone n'envoyant rien quand il est immobile.
+int lastPositionRank(List<JournalEntry> journal, DateTime? at) => at == null
+    ? journal.length
+    : journal.where((e) => !e.at.isAfter(at)).length;
+
 /// Le rouge est réservé à une alerte restée sans réponse.
 Color journalToneColor(JournalTone tone) => switch (tone) {
   JournalTone.neutral => const Color(0xFF64748B),
