@@ -54,6 +54,41 @@ class SharedRide {
     return '${days[d.weekday - 1]} ${d.day} ${months[d.month - 1]} ${d.year}';
   }
 
+  /// Nom à afficher, sans la date de la sortie que l'app y inscrit d'office
+  /// (« Prat d'albis. 28 déc 2026 · matin » → « Prat d'albis · matin ») : elle
+  /// est toujours affichée juste à côté. Une autre date que celle du départ est
+  /// gardée, elle informe. S'il ne reste que le moment de la journée, ou rien :
+  /// « Sortie · midi », « Sortie ». Null si la sortie n'a pas de nom.
+  String? get displayName {
+    final full = name;
+    final d = startedAt;
+    if (full == null || d == null) return full;
+    // Le téléphone abrège en trois lettres : jan, fév, mar, aoû, sep…
+    const months = ['janv?(?:ier)?', 'févr?(?:ier)?', 'mars?', 'avr(?:il)?', 'mai', 'juin',
+                    'juil(?:let)?', 'août?', 'sept?(?:embre)?', 'oct(?:obre)?',
+                    'nov(?:embre)?', 'déc(?:embre)?'];
+    const weekday = r'(?:(?:lun|mar|mer|jeu|ven|sam|dim)(?:di|credi|dredi|edi|anche)?\.?\s+)?';
+    // « Sortie du sam. 3 oct » : la préposition part avec la date.
+    const preposition = r'(?:(?:du|le)\s+)?';
+    final day = '0?${d.day}';
+    final month = '0?${d.month}';
+    final date = '(?:$day(?:er)?\\s+${months[d.month - 1]}\\.?(?:\\s+${d.year})?'
+        '|$day[/.-]$month[/.-](?:${d.year}|${d.year % 100})'
+        '|${d.year}-$month-$day)';
+    const separators = r'[\s.,;:·|()–—-]*';
+    final stripped = full
+        .replaceFirst(
+            RegExp('$separators(?<![\\p{L}\\d])$preposition$weekday$date(?![\\p{L}\\d])$separators',
+                caseSensitive: false, unicode: true),
+            ' · ')
+        .replaceAll(RegExp(r'^[\s·]+|[\s·]+$'), '');
+    if (stripped.isEmpty) return 'Sortie';
+    const moments = {'matin', 'midi', 'après-midi', 'soir', 'nuit'};
+    return moments.contains(stripped.toLowerCase())
+        ? 'Sortie · ${stripped.toLowerCase()}'
+        : stripped;
+  }
+
   /// « Décembre 2026 » : titre de groupe dans la liste.
   String get monthLabel {
     final d = startedAt;
@@ -164,18 +199,33 @@ class RideNavigatorBar extends StatelessWidget {
     );
   }
 
+  /// Si la place manque, c'est le nom qui se tronque — jamais la distance ni la
+  /// durée.
+  Widget _subtitle(SharedRide ride) {
+    const style = TextStyle(color: Colors.white60, fontSize: 12, fontWeight: FontWeight.w500);
+    final name = ride.displayName;
+    final stats = ride.statsLabel;
+    return LayoutBuilder(
+      builder: (_, box) => Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        if (name != null)
+          Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: style)),
+        if (stats.isNotEmpty)
+          ConstrainedBox(
+            // Très gros caractères : ne jamais déborder de la barre.
+            constraints: BoxConstraints(maxWidth: box.maxWidth),
+            child: Text(name == null ? stats : ' · $stats',
+                maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+          ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final ride = history.byId(selectedId);
     final older = history.olderThan(selectedId);
     final newer = history.newerThan(selectedId);
     final isLive = ride != null && ride.id == history.liveId;
-    final subtitle = isLive
-        ? 'En direct'
-        : [
-            if (ride?.name != null) ride!.name!,
-            if (ride != null && ride.statsLabel.isNotEmpty) ride.statsLabel,
-          ].join(' · ');
 
     return Container(
       height: 52,
@@ -202,13 +252,12 @@ class RideNavigatorBar extends StatelessWidget {
                       style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
                 ),
               ]),
-              if (subtitle.isNotEmpty)
-                Text(subtitle,
+              if (isLive)
+                const Text('En direct',
                     maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: isLive ? _kLive : Colors.white60,
-                        fontSize: 12,
-                        fontWeight: isLive ? FontWeight.w700 : FontWeight.w500)),
+                    style: TextStyle(color: _kLive, fontSize: 12, fontWeight: FontWeight.w700))
+              else if (ride != null)
+                _subtitle(ride),
             ]),
           ),
           _button(Icons.chevron_right, 'Sortie suivante',
@@ -309,7 +358,7 @@ class RideHistoryList extends StatelessWidget {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       contentPadding: const EdgeInsets.symmetric(horizontal: 10),
       leading: Icon(ride.icon, size: 20, color: live ? _kLive : Colors.white70),
-      title: Text(ride.name ?? ride.dateLabel,
+      title: Text(ride.displayName ?? ride.dateLabel,
           maxLines: 1, overflow: TextOverflow.ellipsis,
           style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
       subtitle: ride.name == null

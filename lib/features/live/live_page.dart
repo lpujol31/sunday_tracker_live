@@ -14,9 +14,15 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:intl/intl.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import 'collapsible_panel.dart';
+import 'endpoint_markers.dart';
+import 'live_status.dart';
+import 'live_styles.dart';
+import 'map_fit.dart';
 import 'ride_stats.dart';
 import 'shared_rides.dart';
 import 'stats_section.dart';
+import 'trace_overlay.dart';
 import 'waypoint_kind.dart';
 
 const List<Map<String, dynamic>> kMapStyles = [
@@ -45,11 +51,7 @@ const List<Map<String, dynamic>> kMapStyles = [
 ];
 
 List<Color> _buildGradientColors(int count) {
-  const colors = [
-    Color(0xFFFF8A00),
-    Color(0xFFD946EF),
-    Color(0xFF6D28D9),
-  ];
+  const colors = kTraceGradient;
   if (count <= 1) return [colors.first];
   return List.generate(count, (i) {
     final t = i / (count - 1);
@@ -68,6 +70,15 @@ const Duration _kPauseGap = Duration(seconds: 60);
 /// Onglets du volet desktop, dans leur ordre d'affichage : le récapitulatif de
 /// la sortie, ses points de passage, puis les statistiques détaillées.
 enum _SidePanel { overview, waypoints, stats }
+
+/// Ce que la carte fait d'elle-même quand de nouvelles positions arrivent ou que
+/// la zone libre change : suivre la dernière position, garder le tracé entier
+/// cadré, ou ne plus bouger parce que l'utilisateur l'a déplacée à la main.
+enum _CameraMode { follow, fit, free }
+
+/// Partie de la carte que les panneaux mobiles laissent visible : toute la bande
+/// entre les deux, puis les deux rectangles de cette bande sans boutons.
+typedef _FreeZone = ({Rect band, Rect aboveControls, Rect besideControls});
 
 // ── Marqueur « recherche en cours » de la position courante ───────
 /// Icône location_searching magenta posée à même la trace — pas de pastille
@@ -204,7 +215,7 @@ class _DesktopFlatButtonState extends State<_DesktopFlatButton> {
         onTap: widget.onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
-          padding: const EdgeInsets.symmetric(vertical: 13),
+          padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(
             color: _hover ? widget.color.withValues(alpha: 0.14) : Colors.transparent,
             borderRadius: widget.borderRadius,
@@ -260,6 +271,10 @@ class _LivePageState extends State<LivePage> {
   /// les altitudes restent brutes des deux côtés, donc cohérentes.
   double? _altitudeOffsetMeters;
 
+  /// Ange gardien de l'app mobile (ride_json['guardian'] pendant le direct) :
+  /// {state: alerted|cleared, since, alertedAt, clearedAt}. Null = rien.
+  Map<String, dynamic>? _guardianAlert;
+
   double _totalDistanceMeters = 0;
   Duration _rideDuration = Duration.zero;
   DateTime? rideStartTime;
@@ -271,12 +286,29 @@ class _LivePageState extends State<LivePage> {
   List<(DateTime, double)> _distanceMarks = const [];
 
   Timer? _tickerTimer;
-  Duration _sinceLastUpdate = Duration.zero;
+  /// Dernier état annoncé dans le titre de l'onglet du navigateur.
+  LiveState? _titledState;
 
   MapController mapController = MapController();
-  int _mapStyleIndex = 0;
+
+  /// Fond de carte, retenu d'une visite à l'autre sur cet appareil.
+  static const _mapStyleKey = 'live_map_style';
+  int _mapStyleIndex = _readMapStyle();
+  static int _readMapStyle() {
+    try {
+      final saved = html.window.localStorage[_mapStyleKey];
+      return math.max(0, kMapStyles.indexWhere((s) => s['label'] == saved));
+    } catch (_) {
+      return 0; // stockage refusé par le navigateur
+    }
+  }
+
+  /// Point du tracé désigné sur un graphique de l'onglet « + d'infos ».
+  final ValueNotifier<LatLng?> _probe = ValueNotifier(null);
   bool _initialCameraDone = false;
   int _cameraRetries = 0;
+  _CameraMode _cameraMode = _CameraMode.follow;
+  _FreeZone? _framedZone;
   bool _mapReady = false;
 
   /// Zoom de la vue d'ouverture et du bouton « recentrer ».
@@ -322,6 +354,9 @@ class _LivePageState extends State<LivePage> {
   /// Volet desktop replié contre le bord droit : la carte reprend toute la
   /// largeur, une poignée verticale permet de le rouvrir.
   bool _panelCollapsed = false;
+  /// Hauteur du panneau bas mobile. Replié, il ne montre plus que distance et
+  /// durée totale.
+  PanelExtent _mobilePanelExtent = PanelExtent.normal;
   // Point de passage mis en évidence dans le volet desktop (tap sur sa pastille
   // carte). Index dans _checkpoints ; null = aucun. _highlightKey est attachée à
   // l'item correspondant pour l'y faire défiler automatiquement.
@@ -343,7 +378,9 @@ class _LivePageState extends State<LivePage> {
   // Overlays posés sur la carte : leur géométrie réelle sert de marge au cadrage
   // du tracé, pour qu'il ne passe pas dessous.
   final GlobalKey _topOverlayKey = GlobalKey();
-  final GlobalKey _bottomOverlayKey = GlobalKey();
+  final GlobalKey _mobileControlsKey = GlobalKey();
+  final GlobalKey _mobilePanelKey = GlobalKey();
+  final GlobalKey _legendKey = GlobalKey();
   // Blocs desktop posés sur la carte : on mesure leurs bords pour savoir quelles
   // colonnes sont occupées (en-tête et contrôles à gauche, volet à droite).
   final GlobalKey _desktopControlsKey = GlobalKey();
@@ -367,7 +404,10 @@ class _LivePageState extends State<LivePage> {
   void _startTicker() {
     _tickerTimer?.cancel();
     _tickerTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (lastUpdate != null) setState(() { _sinceLastUpdate = DateTime.now().difference(lastUpdate!); });
+      if (lastUpdate == null) return;
+      // L'âge de la position avance même si rien n'arrive, et avec lui l'état.
+      _updateDocumentMeta();
+      setState(() {});
     });
   }
 
@@ -379,63 +419,77 @@ class _LivePageState extends State<LivePage> {
     HardwareKeyboard.instance.removeHandler(_onKey);
     _refreshMenuEntry?.remove();
     _refreshMenuEntry = null;
+    _probe.dispose();
     super.dispose();
   }
 
-  /// Pastille de statut du ride. [compact] réduit typo et rembourrage pour le
-  /// bandeau flottant mobile, où elle partage la ligne avec la batterie et le
-  /// signal. [large] est la version desktop posée à côté du titre : fond sombre
-  /// plutôt que teinté, pour tenir à côté d'un titre de 40 px sans crier.
-  Widget _buildStatusPill({bool compact = false, bool large = false, bool mobile = false}) {
+  LiveState get _liveState =>
+      liveStateOf(status: rideStatus, lastFix: lastUpdate, now: DateTime.now());
+
+  Duration get _positionAge =>
+      lastUpdate == null ? Duration.zero : DateTime.now().difference(lastUpdate!);
+
+  /// Ligne de tête : l'heure d'arrivée, ou l'âge de la dernière position.
+  String get _positionTitle => rideStatus == 'unknown' || lastUpdate == null
+      ? 'Position inconnue'
+      : _isFinished
+          ? 'Arrivée à ${_formatHms(lastUpdate)}'
+          : 'Dernière position ${positionAgeLabel(_positionAge)}';
+
+  /// À côté du statut, pendant le direct seulement : batterie et signal. Sans
+  /// signal, on dit ce qu'on ignore plutôt que de répéter le statut.
+  List<Widget> _buildLiveIndicators() => [
+    if (_batteryLevel != null) _buildBatteryChip(_batteryLevel!, large: true),
+    if (_liveState == LiveState.noSignal)
+      const Text('À l\'arrêt ou hors réseau',
+          style: TextStyle(color: Colors.white70, fontSize: 13.5, fontWeight: FontWeight.w500))
+    else
+      _buildSignalIndicator(large: true),
+  ];
+
+  /// Pastille de statut du ride. Pleine dans le volet desktop ([large]) ainsi que
+  /// pour « Ride terminé » partout ; cerclée dans la carte d'état mobile tant que
+  /// la sortie tourne.
+  Widget _buildStatusPill({bool large = false}) {
     final color = getStatusColor();
     final icon = getStatusIcon();
-    final label = _isFinished ? 'Ride terminé'
-        : rideStatus == 'in_progress' ? 'Ride en cours'
-        : rideStatus == 'paused' ? 'Ride en pause'
-        : 'Statut du ride indisponible';
-    if (large) {
-      // Pastille pleine du volet desktop : le statut est l'information la plus
-      // forte de l'onglet, elle porte la couleur en aplat. Sur le jaune de la
-      // pause, le texte passe en sombre — le blanc y serait illisible.
-      final onColor = rideStatus == 'paused' ? const Color(0xFF231705) : Colors.white;
+    final state = _liveState;
+    final label = getStatusLabel();
+    if (large || _isFinished) {
+      // Sur le jaune de la pause, le texte passe en sombre — le blanc y serait
+      // illisible.
+      final onColor = state == LiveState.paused ? const Color(0xFF231705) : Colors.white;
       return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+        padding: large
+            ? const EdgeInsets.symmetric(horizontal: 16, vertical: 11)
+            : const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
           color: color,
           borderRadius: BorderRadius.circular(12),
           boxShadow: [BoxShadow(color: color.withValues(alpha: 0.35), blurRadius: 16, offset: const Offset(0, 4))],
         ),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(rideStatus == 'in_progress' ? Icons.directions_bike : icon, color: onColor, size: 18),
-          const SizedBox(width: 10),
+          Icon(state == LiveState.moving || state == LiveState.inProgress ? Icons.directions_bike : icon, color: onColor, size: large ? 18 : 15),
+          SizedBox(width: large ? 10 : 7),
           Text(label,
-            style: TextStyle(color: onColor, fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: 0.1)),
+            style: TextStyle(color: onColor, fontSize: large ? 15 : 13.5, fontWeight: FontWeight.w700, letterSpacing: 0.1)),
         ]),
       );
     }
-    // [mobile] : même pastille cerclée que la version courte, à la taille des
-    // autres indicateurs de la carte d'état du téléphone.
     return Container(
-      padding: mobile
-          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 6)
-          : compact
-              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 3)
-              : const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: mobile ? 0.13 : 0.15),
+        color: color.withValues(alpha: 0.13),
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: color.withValues(alpha: 0.5), width: 1),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, color: color, size: compact ? 9 : (mobile ? 14 : 13)),
-          SizedBox(width: compact ? 4 : 6),
+          Icon(icon, color: color, size: 14),
+          const SizedBox(width: 6),
           Text(label,
-              style: TextStyle(
-                color: color,
-                fontSize: compact ? 10 : (mobile ? 13.5 : 12),
-                fontWeight: FontWeight.w700)),
+              style: TextStyle(color: color, fontSize: 13.5, fontWeight: FontWeight.w700)),
         ],
       ),
     );
@@ -444,7 +498,8 @@ class _LivePageState extends State<LivePage> {
   bool get _isFinished => rideStatus == 'finished';
 
   /// Durée totale depuis le départ, pauses comprises — le simple temps écoulé,
-  /// à ne pas confondre avec `_rideDuration` qui, lui, retire les pauses.
+  /// à ne pas confondre avec `_rideDuration`, le chrono de l'app, qui retire les
+  /// pauses mais compte les arrêts courts.
   /// Sortie en cours : jusqu'à maintenant (le ticker d'une seconde la fait
   /// avancer) ; sortie terminée : jusqu'au dernier point reçu, c.-à-d. l'arrivée.
   Duration? get _elapsedSinceStart {
@@ -492,47 +547,45 @@ class _LivePageState extends State<LivePage> {
     });
   }
 
-  IconData getStatusIcon() {
-    switch (rideStatus) {
-      case 'in_progress': return Icons.circle;
-      case 'paused': return Icons.pause_circle;
-      case 'finished': return Icons.check_circle;
-      default: return Icons.help;
-    }
-  }
+  IconData getStatusIcon() => switch (_liveState) {
+    LiveState.moving || LiveState.inProgress => Icons.circle,
+    LiveState.paused => Icons.pause_circle,
+    LiveState.noSignal => Icons.signal_cellular_off,
+    LiveState.finished => Icons.check_circle,
+    LiveState.unknown => Icons.help,
+  };
 
-  Color getStatusColor() {
-    switch (rideStatus) {
-      // Violet : couleur du ride en cours (pastille « dernière position »).
-      case 'in_progress': return const Color(0xFF8B5CF6);
-      case 'paused': return const Color(0xFFFACC15);
-      case 'finished': return const Color(0xFF4CAF50);
-      default: return Colors.grey;
-    }
-  }
+  Color getStatusColor() => switch (_liveState) {
+    // Violet : couleur du ride en cours (pastille « dernière position »).
+    LiveState.moving || LiveState.inProgress => const Color(0xFF8B5CF6),
+    LiveState.paused => const Color(0xFFFACC15),
+    LiveState.noSignal => const Color(0xFFEF4444),
+    LiveState.finished => const Color(0xFF4CAF50),
+    LiveState.unknown => Colors.grey,
+  };
 
-  String getStatusLabel() {
-    switch (rideStatus) {
-      case 'in_progress': return 'En cours';
-      case 'paused': return 'En pause';
-      case 'finished': return 'Terminé';
-      default: return 'Inconnu';
-    }
-  }
+  String getStatusLabel() => switch (_liveState) {
+    LiveState.moving => 'En mouvement',
+    LiveState.inProgress => 'Ride en cours',
+    LiveState.paused => 'Ride en pause',
+    LiveState.noSignal => 'Plus de signal',
+    LiveState.finished => 'Ride terminé',
+    LiveState.unknown => 'Statut du ride indisponible',
+  };
 
   Color _getSignalColor() {
     if (_isFinished || lastUpdate == null) return const Color(0xFF4ADE80);
-    final s = _sinceLastUpdate.inSeconds;
-    if (s < 120) return const Color(0xFF4ADE80);
-    if (s < 300) return const Color(0xFFFACC15);
+    final age = _positionAge;
+    if (age < kMovingWithin) return const Color(0xFF4ADE80);
+    if (age < kSignalLostAfter) return const Color(0xFFFACC15);
     return const Color(0xFFF87171);
   }
 
   String _getSignalLabel() {
     if (_isFinished || lastUpdate == null) return 'Signal reçu';
-    final s = _sinceLastUpdate.inSeconds;
-    if (s < 120) return 'Signal reçu';
-    if (s < 300) return 'Signal faible';
+    final age = _positionAge;
+    if (age < kMovingWithin) return 'Signal reçu';
+    if (age < kSignalLostAfter) return 'Signal faible';
     return 'Signal perdu';
   }
 
@@ -664,7 +717,7 @@ class _LivePageState extends State<LivePage> {
     // serré rendait la flèche clignotante — le live n'interroge la base que
     // toutes les 30 s, une position en retard suffisait à l'éteindre.
     if (lastUpdate == null ||
-        DateTime.now().difference(lastUpdate!) > const Duration(minutes: 2)) {
+        _positionAge > kMovingWithin) {
       return null;
     }
     final points = tracePoints;
@@ -764,13 +817,22 @@ class _LivePageState extends State<LivePage> {
         if (s != null) samples.add(s);
       }
     }
+    final start = rideStartTime;
+    final end = DateTime.tryParse(positions.first['created_at'] ?? '');
     _stats = RideStats.fromSamples(
       samples,
       distanceMeters: _totalDistanceMeters,
       duration: _rideDuration,
+      elapsed: _isFinished && start != null && end != null && end.isAfter(start)
+          ? end.difference(start)
+          : null,
       altitudeOffsetMeters: _altitudeOffsetMeters,
     );
   }
+
+  /// Temps en mouvement, arrêts exclus : la même valeur que dans « + d'infos ».
+  String get _movingTimeLabel =>
+      _stats.hasSpeed ? _formatDuration(_stats.movingTime) : '--:--:--';
 
   String _formatDistance(double meters) {
     if (meters < 1000) return '${meters.toStringAsFixed(0)} m';
@@ -828,12 +890,106 @@ class _LivePageState extends State<LivePage> {
     return box.localToGlobal(Offset.zero).dx + box.size.width;
   }
 
-  /// Zones libres candidates pour cadrer le tracé, exprimées en marges à retirer
+  /// Téléphone en paysage : trop peu de hauteur pour empiler en-tête, carte et
+  /// panneau. On prend la disposition du web, volet latéral, en plus serré.
+  bool get _isShortLandscape {
+    final size = MediaQuery.sizeOf(context);
+    return size.height < 480 && size.width > size.height && size.width < 1000;
+  }
+
+  bool get _isMobileLayout => MediaQuery.sizeOf(context).width < 900 && !_isShortLandscape;
+
+  /// Petits écrans : la carte se cadre dans la zone libre exacte ([_freeZone]).
+  bool get _isSmallScreen => _isMobileLayout || _isShortLandscape;
+
+  double get _panelWidth => _isShortLandscape
+      ? (MediaQuery.sizeOf(context).width * 0.47).clamp(280.0, 360.0)
+      : _kPanelWidth;
+
+  Rect? _blockRect(GlobalKey key) {
+    final box = key.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    return box.localToGlobal(Offset.zero) & box.size;
+  }
+
+  /// Zone libre des petits écrans, mesurée sur les panneaux réellement affichés.
+  /// Null tant qu'ils ne sont pas mis en page.
+  _FreeZone? _freeZone() {
+    const margin = 10.0;
+    final top = _blockRect(_topOverlayKey);
+    if (_isShortLandscape) {
+      final controls = _blockRect(_desktopControlsKey);
+      if (top == null || controls == null) return null;
+      final size = MediaQuery.sizeOf(context);
+      // Calculé et non mesuré : le volet glisse encore quand on le replie.
+      final right = size.width - MediaQuery.paddingOf(context).right - margin -
+          (_panelCollapsed ? 40 : _panelWidth + _kLandscapeMargin);
+      final bottom = size.height - margin;
+      // Volet replié : la barre des sorties reste, et c'est elle qui borne le haut.
+      final y = _panelCollapsed && _profileSlug != null
+          ? math.max(top.bottom,
+              MediaQuery.paddingOf(context).top + _kLandscapeMargin + 52 + margin)
+          : top.bottom;
+      return (
+        band: Rect.fromLTRB(margin, y, right, bottom),
+        aboveControls: Rect.fromLTRB(margin, y, right, controls.top - margin),
+        besideControls: Rect.fromLTRB(
+            controls.right + margin, y, right, _aboveLegend(bottom, margin)),
+      );
+    }
+    final controls = _blockRect(_mobileControlsKey);
+    final panel = _blockRect(_mobilePanelKey);
+    if (top == null || controls == null || panel == null) return null;
+    final y = top.bottom - _kMobileTopGap + margin;
+    final right = MediaQuery.sizeOf(context).width - margin;
+    return (
+      band: Rect.fromLTRB(margin, y, right, panel.top - margin),
+      aboveControls: Rect.fromLTRB(margin, y, right, controls.top - margin),
+      besideControls: Rect.fromLTRB(
+          margin, y, controls.left - margin, _aboveLegend(panel.top - margin, margin)),
+    );
+  }
+
+  /// [bottom], remonté au-dessus de la légende du tracé si elle est affichée.
+  double _aboveLegend(double bottom, double margin) {
+    final legend = _blockRect(_legendKey);
+    return legend == null ? bottom : math.min(bottom, legend.top - margin);
+  }
+
+  Widget _buildTraceLegend() =>
+      KeyedSubtree(key: _legendKey, child: TraceLegend(finished: _isFinished));
+
+  /// Ce que le cadrage mobile doit garder visible : le tracé, réduit aux coins de
+  /// son emprise, et chaque marqueur avec la place qu'il prend à l'écran.
+  List<FitItem> _mobileFitItems(List<LatLng> points) {
+    final bounds = LatLngBounds.fromPoints(points);
+    final stroke = Rect.fromCircle(center: Offset.zero, radius: 4);
+    return [
+      (at: bounds.northWest, extent: stroke),
+      (at: bounds.southEast, extent: stroke),
+      (at: points.first, extent: EndpointMarkers.extent),
+      if (_isFinished)
+        (at: points.last, extent: EndpointMarkers.extent)
+      else
+        (
+          at: LatLng(latitude!, longitude!),
+          extent: Rect.fromCircle(center: Offset.zero, radius: _PulsingPositionMarker.size / 2),
+        ),
+      for (final cp in _checkpoints)
+        if (_isCheckpointOnMap(cp))
+          () {
+            final at = LatLng((cp['lat'] as num).toDouble(), (cp['lng'] as num).toDouble());
+            final badge = Rect.fromCircle(
+              center: _leaderDirection(at) * _kWaypointLead, radius: _kWaypointBadge / 2 + 3);
+            return (at: at, extent: badge.expandToInclude(stroke));
+          }(),
+    ];
+  }
+
+  /// Zones libres desktop candidates pour cadrer le tracé, exprimées en marges à retirer
   /// de la carte (qui occupe tout l'écran, les panneaux la recouvrant).
   ///
-  /// En mobile les panneaux sont des bandeaux pleine largeur : la seule zone
-  /// libre est la bande horizontale entre les deux. En desktop les blocs sont
-  /// dans les coins (titre en haut à gauche, contrôles en bas à gauche, volet à
+  /// Les blocs sont dans les coins (titre en haut à gauche, contrôles en bas à gauche, volet à
   /// droite) : réserver la hauteur du titre sur *toute* la largeur ampute la
   /// carte pour rien. On propose donc aussi une zone « pleine hauteur, colonne
   /// du titre réservée », et [_fitBounds] garde celle qui permet le plus gros
@@ -846,15 +1002,7 @@ class _LivePageState extends State<LivePage> {
   List<EdgeInsets> _mapFitCandidates() {
     const margin = 24.0;
     final size = MediaQuery.sizeOf(context);
-    final isMobileLayout = size.width < 900;
     final top = _overlayHeight(_topOverlayKey).clamp(0.0, size.height * 0.30);
-    final bottom = _overlayHeight(_bottomOverlayKey).clamp(0.0, size.height * 0.50);
-
-    if (isMobileLayout) {
-      // Les deux bandeaux mobiles sont pleine largeur (contrôles carte compris,
-      // portés par celui du bas) : la seule zone libre est entre les deux.
-      return [EdgeInsets.fromLTRB(margin, top + 16, margin, bottom + 16)];
-    }
 
     // Colonne de droite : le volet flottant, replié ou non.
     final panelLeft = _panelCollapsed ? null : _blockLeftEdge(_desktopPanelKey);
@@ -890,8 +1038,21 @@ class _LivePageState extends State<LivePage> {
     final spanLat = lats.reduce(math.max) - lats.reduce(math.min);
     final spanLng = lngs.reduce(math.max) - lngs.reduce(math.min);
     if (spanLat < 1e-6 && spanLng < 1e-6) {
-      _moveTo(points.first, _kDefaultZoom);
-      return true; // positionné correctement, inutile de réessayer
+      // Positionné correctement : inutile de réessayer.
+      return _centerOn(points.first, _kDefaultZoom);
+    }
+    if (_isSmallScreen) {
+      final zone = _freeZone();
+      if (zone == null) return false;
+      final fit = fitItems(
+        items: _mobileFitItems(points),
+        screen: MediaQuery.sizeOf(context),
+        areas: [zone.aboveControls, zone.besideControls],
+        maxZoom: math.min(18.0, (kMapStyles[_mapStyleIndex]['maxZoom'] as int).toDouble()),
+      );
+      return fit == null
+          ? _centerOn(points.last, _kDefaultZoom)
+          : _moveTo(fit.center, fit.zoom);
     }
     final bounds = LatLngBounds.fromPoints(points);
     // On simule le cadrage dans chaque zone libre candidate (fit() ne bouge pas
@@ -922,12 +1083,13 @@ class _LivePageState extends State<LivePage> {
   /// arrivant sur un live, c'est où en est la sortie — pas la forme de tout le
   /// parcours, qui reste à un clic sur « cadrer le tracé ».
   ///
-  /// Exception : une sortie passée ouverte par le lien permanent. Là, c'est
-  /// justement le parcours entier qu'on vient revoir.
+  /// Exception : une sortie terminée, ouverte par le lien permanent ou sur
+  /// mobile. Là, c'est justement le parcours entier qu'on vient revoir.
   void _applyInitialCamera() {
     if (!_mapReady || _initialCameraDone) return;
     if (latitude == null || longitude == null) return;
-    if (_profileSlug != null && _isFinished) {
+    if (_isFinished && (_profileSlug != null || _isSmallScreen)) {
+      _cameraMode = _CameraMode.fit;
       // Carte pas encore dimensionnée : on réessaie, sans boucler indéfiniment.
       if (_fitBounds(tracePoints) || ++_cameraRetries > 60) {
         _initialCameraDone = true;
@@ -939,7 +1101,8 @@ class _LivePageState extends State<LivePage> {
       }
       return;
     }
-    if (_moveTo(LatLng(latitude!, longitude!), _kDefaultZoom)) {
+    _cameraMode = _CameraMode.follow;
+    if (_centerOn(LatLng(latitude!, longitude!), _kDefaultZoom)) {
       _initialCameraDone = true;
     } else {
       // Carte pas encore dimensionnée (timing web) : on réessaie au frame suivant.
@@ -959,34 +1122,89 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  void _recenter() {
-    if (latitude == null || longitude == null) return;
-    _moveTo(LatLng(latitude!, longitude!), _kDefaultZoom);
+  /// Centre la carte sur [at] : au milieu de l'écran en desktop, au milieu de la
+  /// zone libre en mobile, où les panneaux couvrent une bonne part de la carte.
+  bool _centerOn(LatLng at, double zoom) {
+    final zone = _isSmallScreen ? _freeZone() : null;
+    if (zone == null) return _moveTo(at, zoom);
+    final screen = MediaQuery.sizeOf(context);
+    // Boutons à l'horizontale (écran bas) : ils atteignent le milieu de la bande.
+    final area = _isShortLandscape
+        ? zone.besideControls
+        : zone.besideControls.right < screen.width / 2 + 40 ? zone.aboveControls : zone.band;
+    return _moveTo(centerInArea(at, zoom, screen, area), zoom);
   }
 
-  void _updateDocumentMeta(String status) {
+  /// Bouton « ma position » : reprend aussi le suivi.
+  void _recenter() {
+    if (latitude == null || longitude == null) return;
+    _cameraMode = _CameraMode.follow;
+    _centerOn(LatLng(latitude!, longitude!), _kDefaultZoom);
+  }
+
+  /// Bouton « cadrer le tracé ».
+  void _fitTrace() {
+    final points = tracePoints;
+    if (points.isEmpty) return;
+    _cameraMode = _CameraMode.fit;
+    _fitBounds(points);
+  }
+
+  /// Remet la carte en place après l'arrivée de positions ou un changement de
+  /// zone libre, sauf si l'utilisateur l'a déplacée.
+  void _applyCameraMode() {
+    switch (_cameraMode) {
+      case _CameraMode.free:
+        break;
+      case _CameraMode.fit:
+        _fitBounds(tracePoints);
+      case _CameraMode.follow:
+        var zoom = _kDefaultZoom;
+        try {
+          final current = mapController.camera.zoom;
+          if (current.isFinite) zoom = current;
+        } catch (_) {}
+        _centerOn(LatLng(latitude!, longitude!), zoom);
+    }
+  }
+
+  /// Après chaque affichage mobile : si les panneaux ont changé de taille (repli,
+  /// onglet, rotation…), la carte se recale sur la nouvelle zone libre.
+  void _watchFreeZone() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_initialCameraDone || !_mapReady || !_isSmallScreen) return;
+      // Panneau agrandi : on lit son contenu, la carte n'a plus la place de
+      // montrer le tracé. Elle garde son cadrage jusqu'au retour.
+      if (_isMobileLayout && _mobilePanelExtent == PanelExtent.enlarged) return;
+      final zone = _freeZone();
+      if (zone == null || zone == _framedZone) return;
+      _framedZone = zone;
+      _applyCameraMode();
+    });
+  }
+
+  void _updateDocumentMeta() {
+    final state = _liveState;
+    if (state == _titledState) return;
+    _titledState = state;
     try {
-      final icon = status == 'finished'
-          ? '🟢'
-          : status == 'in_progress'
-              ? '🔵'
-              : status == 'paused'
-                  ? '🟡'
-                  : '⚪';
-      final label = status == 'finished'
-          ? 'Ride terminé'
-          : status == 'in_progress'
-              ? 'En cours'
-              : status == 'paused'
-                  ? 'En pause'
-                  : 'Statut du ride indisponible';
-      html.document.title = '$icon $label';
+      final icon = switch (state) {
+        LiveState.finished => '🟢',
+        LiveState.moving || LiveState.inProgress => '🔵',
+        LiveState.paused => '🟡',
+        LiveState.noSignal => '🔴',
+        LiveState.unknown => '⚪',
+      };
+      html.document.title = '$icon ${getStatusLabel()}';
     } catch (_) {}
   }
 
-  void _checkStatusChange(String newStatus) {
-    _updateDocumentMeta(newStatus);
-    if (_previousRideStatus != null && _previousRideStatus != newStatus) {
+  /// [lastFix] : dernière position reçue avec ce statut. Trop ancienne, elle ne
+  /// permet pas d'annoncer une pause (cf. [LiveState.noSignal]).
+  void _checkStatusChange(String newStatus, DateTime? lastFix) {
+    final stale = newStatus == 'paused' &&
+        liveStateOf(status: newStatus, lastFix: lastFix, now: DateTime.now()) != LiveState.paused;
+    if (_previousRideStatus != null && _previousRideStatus != newStatus && !stale) {
       final label = newStatus == 'in_progress' ? 'Le ride a repris ▶'
           : newStatus == 'paused' ? 'Le ride est en pause ⏸'
           : newStatus == 'finished' ? 'Le ride est terminé ✓'
@@ -1153,7 +1371,8 @@ class _LivePageState extends State<LivePage> {
       } else {
         _displayedRideId = _selectedRideId;
       }
-      _checkStatusChange(newStatus);
+      final latest = (result['positions'] as List?)?.firstOrNull as Map?;
+      _checkStatusChange(newStatus, DateTime.tryParse('${latest?['created_at']}'));
       rideStatus = newStatus;
       final parsedPositions = ((result['positions'] as List?) ?? [])
           .map((p) => Map<String, dynamic>.from(p as Map))
@@ -1181,8 +1400,13 @@ class _LivePageState extends State<LivePage> {
       // lit `points` ou les stats de ride_json.
       List<Map<String, dynamic>> parsedCheckpoints = [];
       List<Map<String, dynamic>> parsedRideJsonPoints = [];
+      Map<String, dynamic>? parsedGuardian;
       try {
         final rideJson = session['ride_json'] as Map<String, dynamic>?;
+        final rawGuardian = rideJson?['guardian'];
+        if (rawGuardian is Map) {
+          parsedGuardian = Map<String, dynamic>.from(rawGuardian);
+        }
         final rawWaypoints = rideJson?['waypoints'] as List<dynamic>?;
         if (rawWaypoints != null) {
           parsedCheckpoints = rawWaypoints
@@ -1214,6 +1438,7 @@ class _LivePageState extends State<LivePage> {
             (rideJson?['altitudeOffsetMeters'] as num?)?.toDouble();
       } catch (_) {}
       _rideJsonPoints = parsedRideJsonPoints;
+      _guardianAlert = parsedGuardian;
       // Toujours recalculé, même quand ride_json fournit les totaux : c'est ce
       // parcours du tracé qui produit `_distanceMarks`, seule façon de situer un
       // point de passage dans la sortie (« au km 12,4 »). Le sauter laissait la
@@ -1255,18 +1480,14 @@ class _LivePageState extends State<LivePage> {
         _startTicker();
         startAutoRefresh();
       }
+      _updateDocumentMeta();
       _stopPollingIfFinished();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (!_initialCameraDone) {
           _applyInitialCamera();
         } else {
-          double z = 15;
-          try {
-            final current = mapController.camera.zoom;
-            if (current.isFinite) z = current;
-          } catch (_) {}
-          _moveTo(LatLng(latitude!, longitude!), z);
+          _applyCameraMode();
         }
       });
       if (manual) {
@@ -1322,7 +1543,9 @@ class _LivePageState extends State<LivePage> {
     // Assez de place à gauche du bouton ? Sinon on ouvre à sa droite.
     final openOnLeft = btnPos.dx >= menuWidth + gap + margin;
     final double? right = openOnLeft ? overlaySize.width - btnPos.dx + gap : null;
-    final double? left = openOnLeft ? null : btnPos.dx + btnBox.size.width + gap;
+    final double? left = openOnLeft
+        ? null
+        : math.min(btnPos.dx + btnBox.size.width + gap, overlaySize.width - menuWidth - margin);
 
     // Bouton dans la moitié basse : le menu monte depuis son bord bas. Sinon il
     // descend depuis son bord haut.
@@ -1489,6 +1712,9 @@ class _LivePageState extends State<LivePage> {
   /// pas de changer le maxZoom à chaud.
   void _changeMapStyle(int i) {
     if (i == _mapStyleIndex) return;
+    try {
+      html.window.localStorage[_mapStyleKey] = kMapStyles[i]['label'] as String;
+    } catch (_) {}
     final newMaxZoom = (kMapStyles[i]['maxZoom'] as int).toDouble();
     double currentZoom = _savedZoom;
     LatLng? currentCenter = _savedCenter;
@@ -1555,50 +1781,22 @@ class _LivePageState extends State<LivePage> {
   /// (pastille numérotée plutôt qu'une goutte). La boîte est centrée sur la
   /// coordonnée (alignment center) et assez grande pour contenir le décalage dans
   /// n'importe quelle direction.
-  /// Côté de la boîte des markers Départ / Arrivée. La pastille visible fait
-  /// [_kEndpointPinSize] ; le reste de la boîte est une marge de clic, la
-  /// pastille seule étant une cible trop fine à la souris.
-  static const double _kEndpointMarkerBox = 44;
-  static const double _kEndpointPinSize = 26;
+  static const double _kWaypointLead = 30;  // longueur du trait de rappel (px écran)
+  static const double _kWaypointBadge = 30; // diamètre de la pastille numérotée
 
-  /// Pastille Départ / Arrivée posée sur la carte : cliquable comme celles des
-  /// points de passage (elle ouvre les infos du point).
-  Widget _endpointPin({
-    required Color color,
-    required IconData icon,
-    required VoidCallback onTap,
-  }) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        // Sans `opaque`, seul le glyphe de l'icône serait cliquable : un
-        // Container décoré ne se teste pas lui-même, il défère à ses enfants.
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Center(
-          child: Container(
-            width: _kEndpointPinSize,
-            height: _kEndpointPinSize,
-            decoration: BoxDecoration(
-              color: color,
-              shape: BoxShape.circle,
-              boxShadow: [BoxShadow(color: color.withValues(alpha: 0.6), blurRadius: 8)],
-            ),
-            child: Icon(icon, color: Colors.white, size: 16),
-          ),
-        ),
-      ),
-    );
-  }
+  /// Les pauses auto très courtes sont masquées sur la carte pour la
+  /// désencombrer ; elles restent dans le volet « Points de passage ».
+  bool _isCheckpointOnMap(Map cp) =>
+      cp['lat'] != null && cp['lng'] != null && !isShortAutoPause(cp);
 
   Marker _waypointMarker(Map cp, int number) {
     // Bleu = point mémorisé, orange = pause au bouton, orange + étincelle =
     // pause détectée par le mode auto de l'app (cf. WaypointKind).
     final kind = waypointKindOf(cp);
     final color = kind.color;
-    const lead = 30.0;   // longueur du trait de rappel (px écran)
+    const lead = _kWaypointLead;
     const box = 120.0;
-    const badge = 30.0;  // diamètre de la pastille numérotée
+    const badge = _kWaypointBadge;
     final at = LatLng((cp['lat'] as num).toDouble(), (cp['lng'] as num).toDouble());
     final dir = _leaderDirection(at);
     final tip = Offset(dir.dx * lead, dir.dy * lead);
@@ -1680,13 +1878,16 @@ class _LivePageState extends State<LivePage> {
     final gradientColors = _buildGradientColors(points.length);
     // Échelle : sous les contrôles carte en desktop. En mobile le bas de l'écran
     // est déjà pris par les cartes stats.
-    final showScalebar = MediaQuery.sizeOf(context).width >= 900;
+    final showScalebar = !_isSmallScreen;
     return FlutterMap(
         key: ValueKey('map_$_mapStyleIndex'),
         mapController: mapController,
         options: MapOptions(
           initialCenter: _savedCenter ?? currentPosition,
           initialZoom: _savedZoom,
+          onPositionChanged: (_, hasGesture) {
+            if (hasGesture) _cameraMode = _CameraMode.free;
+          },
           onMapReady: () {
             _mapReady = true;
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1698,30 +1899,17 @@ class _LivePageState extends State<LivePage> {
           TileLayer(urlTemplate: kMapStyles[_mapStyleIndex]['url'] as String, subdomains: kMapStyles[_mapStyleIndex]['subdomains'] as List<String>, maxZoom: (kMapStyles[_mapStyleIndex]['maxZoom'] as int).toDouble(), userAgentPackageName: 'com.example.sunday_tracker_live'),
           if (points.length >= 2)
             PolylineLayer(polylines: List.generate(points.length - 1, (i) => Polyline(points: [points[i], points[i + 1]], strokeWidth: 5, color: gradientColors[i]))),
+          if (points.length >= 2) DirectionArrows(points: points),
+          if (points.isNotEmpty)
+            EndpointMarkers(
+              start: points.first,
+              arrival: _isFinished && points.length > 1 ? points.last : null,
+              merge: _isSmallScreen,
+              onStartTap: () => _showEndpointInfo('start'),
+              onArrivalTap: () => _showEndpointInfo('end'),
+              onMergedTap: () => _showEndpointInfo('both'),
+            ),
           MarkerLayer(markers: [
-            if (points.isNotEmpty)
-              Marker(
-                point: points.first,
-                width: _kEndpointMarkerBox, height: _kEndpointMarkerBox,
-                child: _endpointPin(
-                  color: const Color(0xFFFF8A00),
-                  icon: Icons.play_arrow,
-                  onTap: () => _showEndpointInfo('start'),
-                ),
-              ),
-            // Arrivée (pin damier) : uniquement sur un ride terminé. Tant que le
-            // ride tourne, la dernière position n'est pas une arrivée — seul le
-            // point rouge de position courante la marque.
-            if (_isFinished && points.length > 1)
-              Marker(
-                point: points.last,
-                width: _kEndpointMarkerBox, height: _kEndpointMarkerBox,
-                child: _endpointPin(
-                  color: const Color(0xFF6D28D9),
-                  icon: Icons.sports_score_sharp,
-                  onTap: () => _showEndpointInfo('end'),
-                ),
-              ),
             // Position courante (repère magenta pulsé) : uniquement pendant le
             // ride. Sur un ride terminé, la dernière position EST l'arrivée,
             // déjà marquée par le pin damier — le repère serait redondant.
@@ -1739,15 +1927,13 @@ class _LivePageState extends State<LivePage> {
             // pin flottant décalé PERPENDICULAIREMENT à la trace, relié par une
             // fine ligne à un point posé sur sa vraie position GPS. Évite toute
             // superposition avec les markers départ/arrivée. Cf _waypointMarker.
-            // Les pauses auto très courtes sont masquées sur la carte pour la
-            // désencombrer ; elles restent dans le volet « Points de passage »,
-            // d'où la numérotation calée sur l'index de la liste complète.
+            // Les pauses courtes n'y figurent pas (cf. _isCheckpointOnMap), d'où la
+            // numérotation calée sur l'index de la liste complète.
             for (final (i, cp) in _checkpoints.indexed)
-              if (cp['lat'] != null &&
-                  cp['lng'] != null &&
-                  !isShortAutoPause(cp))
+              if (_isCheckpointOnMap(cp))
                 _waypointMarker(cp, i + 1),
           ]),
+          ProbeMarkerLayer(probe: _probe),
           if (showScalebar)
             Scalebar(
               alignment: Alignment.bottomLeft,
@@ -1769,47 +1955,100 @@ class _LivePageState extends State<LivePage> {
   /// En-tête desktop : le titre et la version, rien d'autre — tout l'état de la
   /// sortie vit dans le volet de droite. Le mobile a le sien (cf.
   /// _buildMobileTopOverlay).
+  /// Bandeau de l'ange gardien : rouge tant que l'alerte court (immobile sans
+  /// réponse), vert une fois levée par « Je vais bien ».
+  Widget _buildGuardianBanner() {
+    final g = _guardianAlert;
+    if (g == null) return const SizedBox.shrink();
+    String hhmm(Object? iso) {
+      final d = DateTime.tryParse(iso as String? ?? '');
+      return d == null ? '?' : DateFormat('HH:mm').format(d.toLocal());
+    }
+
+    final alerted = g['state'] == 'alerted';
+    final text = alerted
+        ? 'Alerte : immobile depuis ${hhmm(g['since'])} et aucune réponse '
+            'sur son téléphone. Essayez de l\'appeler.'
+        : 'Fausse alerte levée à ${hhmm(g['clearedAt'])} : tout va bien.';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: alerted ? const Color(0xFFC62828) : const Color(0xFF2E7D32),
+        borderRadius: BorderRadius.circular(12),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 8)],
+      ),
+      child: Row(children: [
+        Icon(alerted ? Icons.warning_amber_rounded : Icons.check_circle_outline,
+            color: Colors.white, size: 22),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(text,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  height: 1.3)),
+        ),
+      ]),
+    );
+  }
+
   Widget _buildTopOverlay(double topPadding) {
+    final compact = _isShortLandscape;
     return Stack(children: [
       // Le voile n'est que décoratif : sans IgnorePointer il avalerait les clics
       // sur toute la bande haute de la carte (un BoxDecoration se teste
       // lui-même au pointeur) — la pastille Départ y tombe très souvent.
       Positioned.fill(child: IgnorePointer(child: _headerScrim())),
       Padding(
-        padding: EdgeInsets.fromLTRB(24, topPadding + 18, 24, 40),
-        child: Row(children: [
-        Column(
-          // Pastille de version chevauchant le bas de « Live », comme une
-          // signature posée sur le titre. Le décalage est peint, pas mis en
-          // page : le bloc garde une hauteur stable et le titre ne bouge pas
-          // quand les détails de version se déplient.
-          key: _desktopHeaderKey,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('Sunday Tracker Live',
-                style: GoogleFonts.robotoCondensed(
-                  color: Colors.white,
-                  fontSize: 40,
-                  height: 1,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.2,
-                  shadows: [const Shadow(color: Colors.black87, blurRadius: 10)],
-                )),
-            Transform.translate(
-              offset: const Offset(8, -10),
-              child: _buildVersionBadge(),
+        padding: compact
+            ? EdgeInsets.fromLTRB(
+                _landscapeLeft, topPadding + 10, _panelWidth + _kLandscapeMargin * 2, 10)
+            : EdgeInsets.fromLTRB(24, topPadding + 18, 24, 67),
+        child: Align(
+          alignment: Alignment.topLeft,
+          // Le titre rétrécit plutôt que de passer sous le volet.
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.topLeft,
+            child: Column(
+              key: _desktopHeaderKey,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text('Sunday Tracker Live',
+                      style: GoogleFonts.robotoCondensed(
+                        color: Colors.white,
+                        fontSize: compact ? 24 : 40,
+                        height: 1,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.2,
+                        shadows: [const Shadow(color: Colors.black87, blurRadius: 10)],
+                      )),
+                  SizedBox(width: compact ? 8 : 12),
+                  _buildVersionBadge(),
+                ]),
+                if (_versionExpanded) ...[
+                  const SizedBox(height: 8),
+                  _buildVersionDetails(),
+                ],
+              ],
             ),
-            if (_versionExpanded)
-              Transform.translate(
-                offset: const Offset(0, -6),
-                child: _buildVersionDetails(),
-              ),
-          ],
+          ),
         ),
-          const Spacer(),
-        ]),
       ),
+      if (_guardianAlert != null)
+        Positioned(
+          top: topPadding + (compact ? 46 : 80),
+          left: compact ? _landscapeLeft + 58 : 24,
+          right: compact ? _panelWidth + _kLandscapeMargin * 2 : null,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: _buildGuardianBanner(),
+          ),
+        ),
     ]);
   }
 
@@ -1849,6 +2088,22 @@ class _LivePageState extends State<LivePage> {
                 : level <= 90
                     ? Icons.battery_6_bar
                     : Icons.battery_full;
+    if (isLowBattery(level)) {
+      return Tooltip(
+        message: 'Batterie du téléphone : $level %',
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: const Color(0xFFB91C1C), borderRadius: BorderRadius.circular(20)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.battery_alert, color: Colors.white, size: 15),
+            const SizedBox(width: 5),
+            Text('Batterie faible · $level %',
+                style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700)),
+          ]),
+        ),
+      );
+    }
     return Tooltip(
       message: 'Batterie du téléphone : $level %',
       child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -1866,17 +2121,21 @@ class _LivePageState extends State<LivePage> {
   /// les fonds de carte (Plan → Satellite → Topo, icône du style courant),
   /// recentrer. Pas de zoom au bouton : molette et pincement s'en chargent.
   ///
-  /// [compact] : version mobile, plus étroite et plus transparente pour masquer
-  /// le moins de tracé possible.
-  Widget _buildMapControls({bool compact = false}) {
-    final side = compact ? 38.0 : 46.0;
-    final iconSize = compact ? 18.0 : 22.0;
+  /// [compact] : version mobile, plus transparente pour masquer le moins de
+  /// tracé possible. Boutons de 48 px, minimum confortable au doigt, alignés en
+  /// ligne si [horizontal].
+  Widget _buildMapControls({bool compact = false, bool horizontal = false}) {
+    final side = compact ? _kMobileControlSide : 46.0;
+    final iconSize = compact ? 20.0 : 22.0;
+    final axis = horizontal ? Axis.horizontal : Axis.vertical;
     final radius = compact ? 13.0 : 16.0;
 
     Widget btn({Key? key, required Widget child, required VoidCallback onTap}) {
       return MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
+          // Sans `opaque`, seul le glyphe de l'icône réagirait au doigt.
+          behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: SizedBox(key: key, width: side, height: side, child: Center(child: child)),
         ),
@@ -1884,8 +2143,9 @@ class _LivePageState extends State<LivePage> {
     }
 
     Widget separator() => Container(
-      height: 1,
-      margin: EdgeInsets.symmetric(horizontal: compact ? 7 : 0),
+      height: horizontal ? side - 14 : 1,
+      width: horizontal ? 1 : null,
+      margin: EdgeInsets.symmetric(horizontal: compact && !horizontal ? 7 : 0),
       color: Colors.white.withValues(alpha: 0.09),
     );
 
@@ -1895,7 +2155,8 @@ class _LivePageState extends State<LivePage> {
         child: BackdropFilter(
           filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Container(
-            width: side,
+            // + 2 : la bordure ne doit pas rogner les 48 px des boutons.
+            width: horizontal ? null : (compact ? side + 2 : side),
             decoration: BoxDecoration(
               color: Colors.black.withValues(alpha: compact ? 0.52 : 0.70),
               borderRadius: BorderRadius.circular(radius),
@@ -1908,7 +2169,7 @@ class _LivePageState extends State<LivePage> {
                 ),
               ],
             ),
-            child: Column(mainAxisSize: MainAxisSize.min, children: children),
+            child: Flex(direction: axis, mainAxisSize: MainAxisSize.min, children: children),
           ),
         ),
       );
@@ -1931,18 +2192,52 @@ class _LivePageState extends State<LivePage> {
       // Ride terminé : plus rien à rafraîchir, le bouton sync disparaît.
       if (!_isFinished) ...[sync, separator()],
       btn(
-        onTap: () { final pts = tracePoints; if (pts.isNotEmpty) _fitBounds(pts); },
+        onTap: _fitTrace,
         child: Icon(Icons.fit_screen, color: Colors.white, size: iconSize),
       ),
       separator(),
-      // Cycle de fond de carte — icône du style courant
-      btn(
-        onTap: () => _changeMapStyle((_mapStyleIndex + 1) % kMapStyles.length),
-        child: Icon(kMapStyles[_mapStyleIndex]['icon'] as IconData, color: Colors.white, size: iconSize),
-      ),
+      _buildMapStyleButton(side: side, iconSize: iconSize),
       separator(),
       btn(onTap: _recenter, child: Icon(Icons.my_location, color: Colors.white, size: iconSize)),
     ]);
+  }
+
+  /// Choix du fond de carte : icône du style courant, menu au toucher.
+  Widget _buildMapStyleButton({required double side, required double iconSize}) {
+    return PopupMenuButton<int>(
+      tooltip: 'Fond de carte',
+      initialValue: _mapStyleIndex,
+      onSelected: _changeMapStyle,
+      color: const Color(0xFF1B1B1B),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: Colors.white12),
+      ),
+      itemBuilder: (_) => [
+        for (final (i, style) in kMapStyles.indexed)
+          PopupMenuItem(
+            value: i,
+            child: Row(children: [
+              Icon(style['icon'] as IconData,
+                  color: i == _mapStyleIndex ? const Color(0xFF8B5CF6) : Colors.white70, size: 20),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(style['label'] as String,
+                    style: TextStyle(
+                      color: Colors.white, fontSize: 14,
+                      fontWeight: i == _mapStyleIndex ? FontWeight.w700 : FontWeight.w500)),
+              ),
+              const SizedBox(width: 12),
+              Icon(Icons.check, size: 18,
+                  color: i == _mapStyleIndex ? const Color(0xFF8B5CF6) : Colors.transparent),
+            ]),
+          ),
+      ],
+      child: SizedBox(
+        width: side, height: side,
+        child: Icon(kMapStyles[_mapStyleIndex]['icon'] as IconData, color: Colors.white, size: iconSize),
+      ),
+    );
   }
 
   /// Date complète : « 27 juil. 2026 ». Le volet desktop est assez large pour
@@ -2034,7 +2329,7 @@ class _LivePageState extends State<LivePage> {
       // avalerait les taps sur les markers de la bande haute.
       Positioned.fill(child: IgnorePointer(child: _headerScrim())),
       Padding(
-        padding: EdgeInsets.fromLTRB(14, topPadding + 10, 14, 16),
+        padding: EdgeInsets.fromLTRB(14, topPadding + 10, 14, _kMobileTopGap),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
           // Titre à gauche, version au coin haut droit : la pastille ne mange ni
           // le titre ni une ligne du bandeau d'état, et le coin droit était de
@@ -2058,6 +2353,7 @@ class _LivePageState extends State<LivePage> {
             _buildRideNavigator(onToggleList: _showRideListSheet),
             const SizedBox(height: 8),
           ],
+          if (_guardianAlert != null) _buildGuardianBanner(),
           _buildMobilePositionCard(),
         ]),
       ),
@@ -2066,27 +2362,25 @@ class _LivePageState extends State<LivePage> {
 
   /// Carte d'état mobile : heure du dernier point, statut, batterie et signal,
   /// puis l'ouverture dans une app de navigation. Reprise de l'aperçu desktop,
-  /// en plus dense.
+  /// en plus dense. Sortie terminée : plus de batterie ni de signal, et
+  /// l'ouverture de la position passe dans « + d'infos ».
   Widget _buildMobilePositionCard() {
     final accent = _isFinished ? const Color(0xFF8B5CF6) : const Color(0xFFD946EF);
-    final unknown = rideStatus == 'unknown' || lastUpdate == null;
 
     final title = Row(children: [
       Icon(_isFinished ? Icons.sports_score_sharp : Icons.place, color: accent, size: 20),
       const SizedBox(width: 9),
       Expanded(
         child: Text(
-          unknown
-              ? 'Position inconnue'
-              : '${_isFinished ? 'Arrivée' : 'Dernière position connue'} à ${_formatHms(lastUpdate)}',
+          _positionTitle,
           maxLines: 1, overflow: TextOverflow.ellipsis,
           style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
       ),
     ]);
     final indicators = <Widget>[
-      _buildStatusPill(mobile: true),
-      if (_batteryLevel != null) _buildBatteryChip(_batteryLevel!, large: true),
-      if (!_isFinished) _buildSignalIndicator(large: true),
+      _buildStatusPill(),
+      // Sortie terminée : ni la batterie ni le signal n'ont plus d'intérêt.
+      if (!_isFinished) ..._buildLiveIndicators(),
     ];
 
     return _glassBox(
@@ -2107,15 +2401,19 @@ class _LivePageState extends State<LivePage> {
             Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: indicators),
           ]),
         ),
-        Container(height: 1, color: Colors.white.withValues(alpha: 0.09)),
-        _buildPanelActionRow(
-          icon: Icons.map_outlined,
-          label: 'Ouvrir la position',
-          onTap: () => _showNavigationSheet(context),
-        ),
+        if (!_isFinished) ...[
+          Container(height: 1, color: Colors.white.withValues(alpha: 0.09)),
+          _buildOpenPositionRow(),
+        ],
       ]),
     );
   }
+
+  Widget _buildOpenPositionRow() => _buildPanelActionRow(
+    icon: Icons.map_outlined,
+    label: 'Ouvrir la position',
+    onTap: () => _showNavigationSheet(context),
+  );
 
   /// Ligne d'action pleine largeur d'un panneau : icône, libellé, chevron.
   Widget _buildPanelActionRow({
@@ -2142,56 +2440,156 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  /// Bas de l'écran mobile : les contrôles carte, puis le panneau à onglets —
-  /// même contenu que le volet desktop (aperçu, points de passage, stats), posé
-  /// à plat en bas de l'écran.
+  /// Marge basse de l'en-tête mobile, et côté des boutons de la carte.
+  static const double _kMobileTopGap = 16;
+  static const double _kMobileControlSide = 48;
+
+  /// Bas de l'écran mobile : les contrôles carte, puis le panneau à onglets
+  /// repliable — même contenu que le volet desktop. Il occupe la hauteur que
+  /// l'en-tête lui laisse : les boutons gardent la leur, c'est le panneau qui
+  /// cède et défile.
   Widget _buildMobileBottomOverlay(double bottomPadding) {
-    final maxPanelHeight = MediaQuery.sizeOf(context).height * 0.44;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(12, 0, 12, 10 + bottomPadding),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.end, children: [
-        _buildMapControls(compact: true),
-        const SizedBox(height: 12),
-        ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxPanelHeight),
-          child: _glassBox(
-            padding: EdgeInsets.zero,
-            radius: 20,
-            opacity: 0.80,
-            blur: true,
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              _buildMobileTabs(),
-              Container(height: 1, color: Colors.white.withValues(alpha: 0.07)),
-              Flexible(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
-                  child: switch (_mobilePanel) {
-                    _SidePanel.overview => _buildMobileOverview(),
-                    _SidePanel.waypoints => _buildMobileWaypointList(),
-                    _SidePanel.stats => RideStatsSection(stats: _stats, live: !_isFinished),
-                  },
+    final preferredHeight = MediaQuery.sizeOf(context).height * 0.44;
+    return LayoutBuilder(builder: (context, constraints) {
+      const gap = 12.0;
+      const minPanelHeight = 220.0;
+      final controlsHeight = (_isFinished ? 3 : 4) * (_kMobileControlSide + 1);
+      final horizontal =
+          constraints.maxHeight - bottomPadding < controlsHeight + gap + minPanelHeight;
+      // Boutons en ligne : c'est au-dessus d'eux que la carte se voit, le panneau
+      // lui laisse une bande lisible.
+      const minMapBand = 130.0;
+      final maxPanelHeight = horizontal
+          ? math.min(preferredHeight, math.max(150.0,
+              constraints.maxHeight - bottomPadding - _kMobileControlSide - gap - 12 - minMapBand))
+          : preferredHeight;
+      final controlsWidth = (horizontal ? controlsHeight : _kMobileControlSide) + 8;
+      // Agrandi, le panneau prend tout sauf l'en-tête et les boutons.
+      final available = constraints.maxHeight - bottomPadding - 10 - gap -
+          (horizontal ? _kMobileControlSide + 2 : controlsHeight + 1);
+      return Padding(
+        padding: EdgeInsets.fromLTRB(12, 0, 12, 10 + bottomPadding),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.end, children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            // Légende du tracé, dans le coin que les boutons laissent libre.
+            Expanded(
+              // Panneau agrandi : la carte n'a plus de place à lui céder.
+              child: _mobilePanelExtent == PanelExtent.enlarged ||
+                      constraints.maxWidth - 24 - controlsWidth < 110
+                  ? const SizedBox.shrink()
+                  : Align(
+                      alignment: Alignment.bottomLeft,
+                      child: FittedBox(fit: BoxFit.scaleDown, child: _buildTraceLegend()),
+                    ),
+            ),
+            const SizedBox(width: 6),
+            KeyedSubtree(
+              key: _mobileControlsKey,
+              child: _buildMapControls(compact: true, horizontal: horizontal),
+            ),
+          ]),
+          const SizedBox(height: gap),
+          Flexible(
+            child: KeyedSubtree(
+              key: _mobilePanelKey,
+              child: _glassBox(
+                padding: EdgeInsets.zero,
+                radius: 20,
+                opacity: 0.80,
+                blur: true,
+                child: CollapsiblePanel(
+                  extent: _mobilePanelExtent,
+                  onSettled: (extent) => setState(() => _mobilePanelExtent = extent),
+                  maxHeight: math.min(maxPanelHeight, available),
+                  enlargedMaxHeight: available,
+                  summary: _buildMobileSummary(),
+                  header: Column(mainAxisSize: MainAxisSize.min, children: [
+                    _buildMobileTabs(),
+                    Container(height: 1, color: Colors.white.withValues(alpha: 0.07)),
+                  ]),
+                  body: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+                    child: switch (_mobilePanel) {
+                      _SidePanel.overview => _buildMobileOverview(),
+                      _SidePanel.waypoints => _buildMobileWaypointList(),
+                      _SidePanel.stats => _buildMobileStats(),
+                    },
+                  ),
                 ),
               ),
-            ]),
+            ),
           ),
+        ]),
+      );
+    });
+  }
+
+  /// Panneau replié : la distance et la durée totale, sur une ligne.
+  Widget _buildMobileSummary() {
+    final elapsed = _elapsedSinceStart;
+    Widget item(LiveMetric metric, String label, String value) => Expanded(
+      child: Row(children: [
+        Icon(metric.icon, color: metric.color, size: 20),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(value,
+                style: TextStyle(color: metric.color, fontSize: 19, height: 1.1, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+            ),
+            Text(label,
+              maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white54, fontSize: 12, fontWeight: FontWeight.w500)),
+          ]),
         ),
+      ]),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+      child: Row(children: [
+        item(LiveMetric.distance, 'Distance', _formatDistance(_totalDistanceMeters)),
+        const SizedBox(width: 14),
+        item(LiveMetric.elapsedTime, 'Durée totale', elapsed == null ? '--:--:--' : _formatDuration(elapsed)),
       ]),
     );
   }
 
+  /// Onglet « + d'infos » mobile. Sortie terminée : il accueille aussi
+  /// l'ouverture de la position, retirée de la carte d'état.
+  Widget _buildMobileStats() {
+    final stats = RideStatsSection(stats: _stats, live: !_isFinished, probe: _probe);
+    if (!_isFinished) return stats;
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Container(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.045),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+        ),
+        child: _buildOpenPositionRow(),
+      ),
+      const SizedBox(height: 10),
+      stats,
+    ]);
+  }
+
   /// Onglet mobile réellement affichable : « + d'infos » disparaît tant qu'il
-  /// n'y a pas assez de points GPS pour calculer des statistiques.
+  /// n'y a pas assez de points GPS pour calculer des statistiques — sauf sortie
+  /// terminée, où il porte « Ouvrir la position ».
+  bool get _hasMobileStats => !_stats.isEmpty || _isFinished;
   _SidePanel get _mobilePanel =>
-      (_openPanel == _SidePanel.stats && _stats.isEmpty) ? _SidePanel.overview : _openPanel;
+      (_openPanel == _SidePanel.stats && !_hasMobileStats) ? _SidePanel.overview : _openPanel;
 
   Widget _buildMobileTabs() {
     final tabs = <(_SidePanel, String)>[
       (_SidePanel.overview, 'Aperçu'),
       (_SidePanel.waypoints, 'Points de passage'),
-      if (!_stats.isEmpty) (_SidePanel.stats, "+ d'infos"),
+      if (_hasMobileStats) (_SidePanel.stats, "+ d'infos"),
     ];
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 0),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
@@ -2212,7 +2610,6 @@ class _LivePageState extends State<LivePage> {
   /// L'heure du dernier point n'y figure pas : la carte d'état, juste au-dessus,
   /// l'annonce déjà (« Position actualisée à … »).
   Widget _buildMobileOverview() {
-    const blue = Color(0xFF38BDF8);
     final elapsed = _elapsedSinceStart;
 
     // IntrinsicHeight : les deux cartes d'une ligne font la même hauteur, même
@@ -2228,39 +2625,31 @@ class _LivePageState extends State<LivePage> {
     return Column(mainAxisSize: MainAxisSize.min, children: [
       row([
         _buildOverviewCard(
-          icon: Icons.place,
-          iconColor: blue,
+          metric: LiveMetric.distance,
           label: 'Distance',
           value: _formatDistance(_totalDistanceMeters),
-          valueColor: blue,
           hero: true,
         ),
         _buildOverviewCard(
-          icon: Icons.timer_outlined,
-          iconColor: blue,
+          metric: LiveMetric.elapsedTime,
           label: 'Durée totale',
           // Sortie sans heure de départ exploitable : la carte garde sa place
           // dans la grille plutôt que de la laisser béante.
           value: elapsed == null ? '--:--:--' : _formatDuration(elapsed),
-          valueColor: Colors.white,
           hero: true,
         ),
       ]),
       const SizedBox(height: 10),
       row([
         _buildOverviewCard(
-          icon: Icons.schedule,
-          iconColor: const Color(0xFFFF8A00),
+          metric: LiveMetric.start,
           label: 'Départ',
           value: _formatHms(rideStartTime),
-          valueColor: const Color(0xFFFF8A00),
         ),
         _buildOverviewCard(
-          icon: Icons.monitor_heart_outlined,
-          iconColor: const Color(0xFF4ADE80),
+          metric: LiveMetric.movingTime,
           label: 'Mouvement',
-          value: _formatDuration(_rideDuration),
-          valueColor: const Color(0xFF4ADE80),
+          value: _movingTimeLabel,
         ),
       ]),
     ]);
@@ -2272,11 +2661,9 @@ class _LivePageState extends State<LivePage> {
   /// [hero] intervertit l'ordre de lecture — valeur d'abord, en plus gros, puis
   /// le libellé dessous — pour les deux mesures de la première ligne.
   Widget _buildOverviewCard({
-    required IconData icon,
-    required Color iconColor,
+    required LiveMetric metric,
     required String label,
     required String value,
-    required Color valueColor,
     bool hero = false,
   }) {
     final labelText = Text(label,
@@ -2288,7 +2675,7 @@ class _LivePageState extends State<LivePage> {
       alignment: Alignment.centerLeft,
       child: Text(value,
         style: TextStyle(
-          color: valueColor, fontSize: hero ? 23 : 17, height: 1.1,
+          color: metric.color, fontSize: hero ? 23 : 17, height: 1.1,
           fontWeight: FontWeight.w700, letterSpacing: -0.3)),
     );
 
@@ -2305,7 +2692,7 @@ class _LivePageState extends State<LivePage> {
         // de la grille (la valeur en haut, le libellé en bas).
         Padding(
           padding: EdgeInsets.only(top: hero ? 3 : 1),
-          child: Icon(icon, color: iconColor, size: hero ? 20 : 15),
+          child: Icon(metric.icon, color: metric.color, size: hero ? 20 : 15),
         ),
         SizedBox(width: hero ? 9 : 8),
         Expanded(
@@ -2335,8 +2722,8 @@ class _LivePageState extends State<LivePage> {
     final rows = <Widget Function(bool isLast)>[];
 
     rows.add((isLast) => _buildMobileWaypointRow(
-      color: const Color(0xFFFF8A00),
-      badge: const Icon(Icons.play_arrow, color: Colors.white, size: 15),
+      color: LiveMetric.start.color,
+      badge: Icon(LiveMetric.start.icon, color: Colors.white, size: 15),
       label: 'Départ',
       time: _formatHms(rideStartTime),
       distance: null,
@@ -2373,8 +2760,8 @@ class _LivePageState extends State<LivePage> {
 
     if (tracePositions.length > 1 || _isFinished) {
       rows.add((isLast) => _buildMobileWaypointRow(
-        color: _isFinished ? const Color(0xFF6D28D9) : const Color(0xFFD946EF),
-        badge: Icon(_isFinished ? Icons.sports_score_sharp : Icons.my_location,
+        color: _isFinished ? LiveMetric.arrival.color : const Color(0xFFD946EF),
+        badge: Icon(_isFinished ? LiveMetric.arrival.icon : Icons.my_location,
           color: Colors.white, size: 15),
         label: _isFinished ? 'Arrivée' : 'Dernière position',
         time: _formatHms(lastUpdate),
@@ -2608,7 +2995,7 @@ class _LivePageState extends State<LivePage> {
         : isNoPosition ? 'Le ride existe mais aucune position GPS n\'a encore été enregistrée. Attends quelques secondes et rafraîchis la page.'
         : 'Une erreur s\'est produite lors de la connexion au serveur. Vérifie ta connexion internet et réessaie.';
 
-    return Column(children: [
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Expanded(child: SingleChildScrollView(padding: const EdgeInsets.all(24), child: Column(crossAxisAlignment: CrossAxisAlignment.center, children: [
         const SizedBox(height: 40),
         Container(width: 80, height: 80, decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle), child: Icon(icon, color: iconColor, size: 36)),
@@ -2618,7 +3005,7 @@ class _LivePageState extends State<LivePage> {
         Text(subtitle, style: const TextStyle(color: Colors.white60, fontSize: 15, height: 1.6), textAlign: TextAlign.center),
         const SizedBox(height: 32),
         if (isMissingCode)
-          Container(width: double.infinity, padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: const Color(0xFF1B1B1B), borderRadius: BorderRadius.circular(16)), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Container(width: double.infinity, constraints: const BoxConstraints(maxWidth: 560), padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: const Color(0xFF1B1B1B), borderRadius: BorderRadius.circular(16)), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             const Text('Comment obtenir un lien valide ?', style: TextStyle(color: Colors.white54, fontSize: 13, fontWeight: FontWeight.w600)),
             const SizedBox(height: 14),
             _buildStep(1, 'Ouvre l\'application Sunday Tracker sur ton téléphone'),
@@ -2662,7 +3049,7 @@ class _LivePageState extends State<LivePage> {
         ),
         const Text('À utiliser si l\'app semble bloquée sur une ancienne version', style: TextStyle(color: Colors.white30, fontSize: 11), textAlign: TextAlign.center),
       ]))),
-      Padding(padding: const EdgeInsets.only(bottom: 16), child: Text(appVersion, style: const TextStyle(color: Colors.white38, fontSize: 11))),
+      Padding(padding: const EdgeInsets.only(bottom: 16), child: Text(appVersion, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white38, fontSize: 11))),
     ]);
   }
 
@@ -2776,7 +3163,7 @@ class _LivePageState extends State<LivePage> {
   /// correspondante de la timeline, le mobile ouvre une feuille de détail.
   /// [which] vaut 'start' ou 'end'.
   void _showEndpointInfo(String which) {
-    final isMobileLayout = MediaQuery.sizeOf(context).width < 900;
+    final isMobileLayout = _isMobileLayout;
     if (isMobileLayout) {
       showModalBottomSheet(
         context: context,
@@ -2791,7 +3178,12 @@ class _LivePageState extends State<LivePage> {
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               Container(width: 48, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(999))),
               const SizedBox(height: 16),
-              _buildEndpointDetail(which),
+              if (which == 'both') ...[
+                _buildEndpointDetail('start'),
+                const Divider(height: 32, color: Colors.white12),
+                _buildEndpointDetail('end'),
+              ] else
+                _buildEndpointDetail(which),
             ]),
           ),
         ),
@@ -2813,11 +3205,11 @@ class _LivePageState extends State<LivePage> {
     final isStart = which == 'start';
     final dt = isStart ? rideStartTime : lastUpdate;
     final color = isStart
-        ? const Color(0xFFFF8A00)
-        : _isFinished ? const Color(0xFF6D28D9) : const Color(0xFFD946EF);
+        ? LiveMetric.start.color
+        : _isFinished ? LiveMetric.arrival.color : const Color(0xFFD946EF);
     final icon = isStart
-        ? Icons.play_arrow
-        : _isFinished ? Icons.sports_score_sharp : Icons.my_location;
+        ? LiveMetric.start.icon
+        : _isFinished ? LiveMetric.arrival.icon : Icons.my_location;
     final label = isStart ? 'Départ' : (_isFinished ? 'Arrivée' : 'Dernière position');
     // Le départ est le premier point de la trace, l'autre bout le dernier.
     final points = tracePoints;
@@ -2862,7 +3254,7 @@ class _LivePageState extends State<LivePage> {
   }
 
   void _showCheckpointInfo(Map cp, int number) {
-    final isMobileLayout = MediaQuery.sizeOf(context).width < 900;
+    final isMobileLayout = _isMobileLayout;
     if (isMobileLayout) {
       showModalBottomSheet(
         context: context,
@@ -2991,12 +3383,12 @@ class _LivePageState extends State<LivePage> {
     final Widget dotInner;
     switch (type) {
       case 'start':
-        dotColor = const Color(0xFFFF8A00);
-        dotInner = const Icon(Icons.play_arrow, color: Colors.white, size: 12);
+        dotColor = LiveMetric.start.color;
+        dotInner = Icon(LiveMetric.start.icon, color: Colors.white, size: 12);
         break;
       case 'end':
-        dotColor = const Color(0xFF6D28D9);
-        dotInner = const Icon(Icons.sports_score_sharp, color: Colors.white, size: 12);
+        dotColor = LiveMetric.arrival.color;
+        dotInner = Icon(LiveMetric.arrival.icon, color: Colors.white, size: 12);
         break;
       case 'current':
         dotColor = const Color(0xFFD946EF);
@@ -3136,9 +3528,7 @@ class _LivePageState extends State<LivePage> {
       );
     }
 
-    final departurePos = tracePositions.last;
     final latestPos = tracePositions.first;
-    final departureTime = DateTime.tryParse(departurePos['created_at'] ?? '')?.toLocal();
     final latestTime = DateTime.tryParse(latestPos['created_at'] ?? '')?.toLocal();
     final hasEndPoint = tracePositions.length > 1 || _isFinished;
     final total = 1 + _checkpoints.length + (hasEndPoint ? 1 : 0);
@@ -3146,11 +3536,13 @@ class _LivePageState extends State<LivePage> {
 
     final widgets = <Widget>[];
 
-    final startHighlighted = _highlightedEndpoint == 'start';
+    // 'both' : pastille fusionnée d'une boucle.
+    final bothHighlighted = _highlightedEndpoint == 'both';
+    final startHighlighted = _highlightedEndpoint == 'start' || bothHighlighted;
     widgets.add(KeyedSubtree(
       key: startHighlighted ? _highlightKey : null,
       child: _buildTimelinePoint(
-        type: 'start', label: 'Départ', time: departureTime,
+        type: 'start', label: 'Départ', time: rideStartTime?.toLocal(),
         isLast: ++idx == total,
         highlighted: startHighlighted,
       ),
@@ -3178,9 +3570,9 @@ class _LivePageState extends State<LivePage> {
     }
 
     if (hasEndPoint) {
-      final endHighlighted = _highlightedEndpoint == 'end';
+      final endHighlighted = _highlightedEndpoint == 'end' || bothHighlighted;
       widgets.add(KeyedSubtree(
-        key: endHighlighted ? _highlightKey : null,
+        key: endHighlighted && !bothHighlighted ? _highlightKey : null,
         child: _buildTimelinePoint(
           type: _isFinished ? 'end' : 'current',
           label: _isFinished ? 'Arrivée' : 'Dernière position',
@@ -3194,6 +3586,10 @@ class _LivePageState extends State<LivePage> {
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: widgets);
   }
+
+  /// Téléphone en paysage : marge des blocs, et bord gauche hors encoche.
+  static const double _kLandscapeMargin = 8;
+  double get _landscapeLeft => MediaQuery.paddingOf(context).left + 12;
 
   /// Largeur du volet desktop, bords compris.
   static const double _kPanelWidth = 430;
@@ -3230,20 +3626,32 @@ class _LivePageState extends State<LivePage> {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 16, 10, 0),
               child: Row(children: [
-                for (final (panel, label) in tabs)
-                  _buildPanelTab(label: label, panel: panel, active: panel == active),
-                const Spacer(),
+                // Volet étroit (paysage) : les onglets rétrécissent au besoin.
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Row(children: [
+                      for (final (panel, label) in tabs)
+                        _buildPanelTab(label: label, panel: panel, active: panel == active),
+                    ]),
+                  ),
+                ),
                 _buildPanelCollapseButton(),
               ]),
             ),
             Container(height: 1, color: Colors.white.withValues(alpha: 0.07)),
             Flexible(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+                // Une clé par onglet : chacun s'ouvre en haut de son contenu, sans
+                // hériter du défilement de l'onglet précédent.
+                key: ValueKey(active),
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
                 child: switch (active) {
                   _SidePanel.overview => _buildOverviewTab(),
                   _SidePanel.waypoints => _buildWaypointTimeline(),
-                  _SidePanel.stats => RideStatsSection(stats: _stats, live: !_isFinished),
+                  _SidePanel.stats =>
+                    RideStatsSection(stats: _stats, live: !_isFinished, probe: _probe),
                 },
               ),
             ),
@@ -3368,30 +3776,25 @@ class _LivePageState extends State<LivePage> {
   /// batterie, signal), l'ouverture dans une app de navigation, puis le résumé
   /// chiffré de la sortie.
   Widget _buildOverviewTab() {
-    const violet = Color(0xFF8B5CF6);
-    final unknown = rideStatus == 'unknown' || lastUpdate == null;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          unknown
-              ? 'Position inconnue'
-              : '${_isFinished ? 'Arrivée' : 'Position actualisée'} à ${_formatHms(lastUpdate)}',
+          _positionTitle,
           style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 10),
         _buildStatusPill(large: true),
-        if (_batteryLevel != null) ...[
-          const SizedBox(height: 14),
-          _buildBatteryChip(_batteryLevel!, large: true),
-        ],
+        // Sortie terminée : ni la batterie ni le signal n'ont plus d'intérêt.
         if (!_isFinished) ...[
           const SizedBox(height: 10),
-          _buildSignalIndicator(large: true),
+          Wrap(
+            spacing: 18, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center,
+            children: _buildLiveIndicators(),
+          ),
         ],
-        const SizedBox(height: 18),
+        const SizedBox(height: 12),
         _DesktopFlatButton(
           icon: Icons.map_outlined,
           label: 'Ouvrir la position',
@@ -3400,36 +3803,31 @@ class _LivePageState extends State<LivePage> {
           border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
           onTap: () => _showNavigationSheet(context),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 12),
         Container(height: 1, color: Colors.white.withValues(alpha: 0.08)),
-        const SizedBox(height: 6),
+        const SizedBox(height: 4),
         _buildOverviewRow(
-          icon: Icons.play_arrow,
-          color: const Color(0xFFFF8A00),
+          metric: LiveMetric.start,
           label: 'Départ',
           sub: _formatLongDateFr(rideStartTime),
           value: _formatHms(rideStartTime),
         ),
-        // Pas de ligne pour le dernier point : son heure est déjà en tête de
-        // l'onglet (« Position actualisée à … »), la répéter ici n'apprend rien.
+        // Pas de ligne pour le dernier point : l'onglet s'ouvre dessus.
         _buildOverviewRow(
-          icon: Icons.add_road,
-          color: violet,
+          metric: LiveMetric.distance,
           label: 'Distance',
           value: _formatDistance(_totalDistanceMeters),
         ),
         // Mêmes libellés et icônes que l'app mobile : chronomètre vert pour le
         // temps de roulage, horloge blanche pour le temps écoulé.
         _buildOverviewRow(
-          icon: Icons.timer_outlined,
-          color: const Color(0xFF4ADE80),
+          metric: LiveMetric.movingTime,
           label: 'Durée mouv.',
-          value: _formatDuration(_rideDuration),
+          value: _movingTimeLabel,
         ),
         if (_elapsedSinceStart != null)
           _buildOverviewRow(
-            icon: Icons.schedule,
-            color: Colors.white,
+            metric: LiveMetric.elapsedTime,
             label: 'Durée totale',
             value: _formatDuration(_elapsedSinceStart!),
           ),
@@ -3440,22 +3838,21 @@ class _LivePageState extends State<LivePage> {
   /// Une ligne du résumé : pastille d'icône, libellé (+ date au besoin), valeur
   /// calée à droite dans la couleur de la ligne.
   Widget _buildOverviewRow({
-    required IconData icon,
-    required Color color,
+    required LiveMetric metric,
     required String label,
     String? sub,
     required String value,
   }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(children: [
         Container(
-          width: 40, height: 40,
+          width: 36, height: 36,
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.06),
             borderRadius: BorderRadius.circular(12),
           ),
-          child: Icon(icon, color: color, size: 20),
+          child: Icon(metric.icon, color: metric.color, size: 20),
         ),
         const SizedBox(width: 14),
         Expanded(
@@ -3477,7 +3874,7 @@ class _LivePageState extends State<LivePage> {
         ),
         const SizedBox(width: 10),
         Text(value,
-            style: TextStyle(color: color, fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.2)),
+            style: TextStyle(color: metric.color, fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.2)),
       ]),
     );
   }
@@ -3486,7 +3883,9 @@ class _LivePageState extends State<LivePage> {
 
   /// Barre de navigation entre sorties et, dessous, l'invitation à rejoindre le
   /// direct quand on regarde autre chose.
-  Widget _buildRideNavigator({required VoidCallback onToggleList, bool listOpen = false}) {
+  Widget _buildRideNavigator({
+    required VoidCallback onToggleList, bool listOpen = false,
+  }) {
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       RideNavigatorBar(
         history: _history,
@@ -3542,64 +3941,81 @@ class _LivePageState extends State<LivePage> {
     if (errorMessage != null || latitude == null || longitude == null) {
       return Scaffold(backgroundColor: const Color(0xFF0D0D0D), body: SafeArea(child: _buildErrorScreen()));
     }
-    final screenSize = MediaQuery.sizeOf(context);
-    final isMobileLayout = screenSize.width < 900;
+    final isMobileLayout = _isMobileLayout;
+    final short = _isShortLandscape;
+    if (isMobileLayout || short) _watchFreeZone();
     final topPadding = MediaQuery.of(context).padding.top;
     final bottomPadding = MediaQuery.of(context).padding.bottom;
+    final panelWidth = _panelWidth;
+    final panelRight = short
+        ? _kLandscapeMargin + MediaQuery.of(context).padding.right
+        : 24.0;
     // Haut du volet desktop : sous la barre des sorties, et sous le bandeau
     // « rejoindre le direct » quand il est là.
-    final panelTop = topPadding + 84 + (_hasOtherLiveRide ? 50 : 0);
+    final panelTop = topPadding + (_hasOtherLiveRide ? 50 : 0) +
+        (short ? _kLandscapeMargin + (_profileSlug != null ? 60 : 0) : 84);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: [
           _buildMap(),
-          Positioned(
-            top: 0, left: 0, right: 0,
-            child: KeyedSubtree(
-              key: _topOverlayKey,
-              child: isMobileLayout
-                  ? _buildMobileTopOverlay(topPadding)
-                  : _buildTopOverlay(topPadding),
+          if (!isMobileLayout)
+            Positioned(
+              top: 0, left: 0, right: 0,
+              child: KeyedSubtree(key: _topOverlayKey, child: _buildTopOverlay(topPadding)),
             ),
-          ),
           // Desktop : contrôles carte en bas à gauche, coin resté libre depuis
           // que tout l'état de la sortie est dans le volet. En mobile ils sont
           // portés par le bas d'écran, juste au-dessus du panneau.
           if (!isMobileLayout)
             Positioned(
-              left: 22,
-              bottom: 46 + bottomPadding,
-              child: KeyedSubtree(key: _desktopControlsKey, child: _buildMapControls()),
-            ),
-          if (isMobileLayout)
-            Positioned(
-              bottom: 0, left: 0, right: 0,
+              left: short ? _landscapeLeft : 22,
+              bottom: (short ? 10 : 46) + bottomPadding,
               child: KeyedSubtree(
-                key: _bottomOverlayKey,
-                child: _buildMobileBottomOverlay(bottomPadding),
-              ),
+                  key: _desktopControlsKey, child: _buildMapControls(compact: short)),
             ),
+          // Légende du tracé : à droite de l'échelle, ou des boutons en paysage.
+          if (!isMobileLayout)
+            Positioned(
+              left: short ? _landscapeLeft + 62 : 190,
+              bottom: 10 + bottomPadding,
+              child: _buildTraceLegend(),
+            ),
+          // Mobile : en-tête et bas d'écran se partagent la hauteur, si bien que
+          // le second ne peut pas passer sous le premier.
+          if (isMobileLayout)
+            Column(children: [
+              KeyedSubtree(key: _topOverlayKey, child: _buildMobileTopOverlay(topPadding)),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: _buildMobileBottomOverlay(bottomPadding),
+                ),
+              ),
+            ]),
           // Desktop : volet flottant à droite, et sa poignée quand il est replié.
           if (!isMobileLayout) ...[
             if (_profileSlug != null)
               Positioned(
-                top: topPadding + 22,
-                right: 24,
-                width: _kPanelWidth,
-                child: _buildRideNavigator(onToggleList: _toggleRideList, listOpen: _rideListOpen),
+                top: topPadding + (short ? _kLandscapeMargin : 22),
+                right: panelRight,
+                width: panelWidth,
+                child: _buildRideNavigator(
+                    onToggleList: _toggleRideList, listOpen: _rideListOpen),
               ),
             AnimatedPositioned(
               duration: const Duration(milliseconds: 260),
               curve: Curves.easeInOut,
               top: panelTop,
-              bottom: 28 + bottomPadding,
-              right: _panelCollapsed ? -(_kPanelWidth + 30) : 24,
-              width: _kPanelWidth,
-              // Le volet s'arrête à la hauteur de son contenu, centré dans la
-              // place disponible, et ne défile qu'au-delà.
-              child: Center(
+              bottom: (short ? _kLandscapeMargin : 28) + bottomPadding,
+              right: _panelCollapsed ? -(panelWidth + 30) : panelRight,
+              width: panelWidth,
+              // Le volet s'arrête à la hauteur de son contenu et ne défile
+              // qu'au-delà. Calé en haut : les onglets restent au même endroit
+              // quelle que soit la hauteur de celui qu'on ouvre.
+              child: Align(
+                alignment: Alignment.topCenter,
                 child: KeyedSubtree(
                   key: _desktopPanelKey,
                   child: _rideListOpen

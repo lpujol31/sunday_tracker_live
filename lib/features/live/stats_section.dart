@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
 
+import 'profile_chart.dart';
 import 'ride_stats.dart';
 
 /// Cartes « Dénivelé » et « Vitesse », reprises de l'écran détail du ride de
@@ -16,7 +18,10 @@ class RideStatsSection extends StatelessWidget {
   /// tracé final) et continueront d'évoluer.
   final bool live;
 
-  const RideStatsSection({super.key, required this.stats, required this.live});
+  /// Reçoit le point désigné sur un graphique, pour le montrer sur la carte.
+  final ValueNotifier<LatLng?>? probe;
+
+  const RideStatsSection({super.key, required this.stats, required this.live, this.probe});
 
   @override
   Widget build(BuildContext context) {
@@ -102,13 +107,16 @@ class RideStatsSection extends StatelessWidget {
                 borderRadius: BorderRadius.circular(10),
                 child: ColoredBox(
                   color: const Color(0xFF111111),
-                  child: CustomPaint(
+                  child: ProfileChart(
                     painter: AltitudeProfilePainter(
                       stats.altProfile,
                       altStart: stats.altStart,
                       altEnd: stats.altEnd,
                     ),
-                    child: const SizedBox.expand(),
+                    points: stats.altPoints,
+                    valueLabel: (i) => '${stats.altProfile[i].toStringAsFixed(0)} m',
+                    color: const Color(0xFFfb923c),
+                    probe: probe,
                   ),
                 ),
               ),
@@ -141,6 +149,7 @@ class RideStatsSection extends StatelessWidget {
 
   // ── Vitesse ────────────────────────────────────────────────────────────────
   Widget _buildSpeedCard() {
+    final shownSpeeds = smoothSpeeds(stats.speedProfile);
     final movingSec = stats.movingTime.inSeconds;
     final stoppedSec = stats.stoppedTime.inSeconds;
 
@@ -166,9 +175,13 @@ class RideStatsSection extends StatelessWidget {
               height: 110,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: CustomPaint(
+                child: ProfileChart(
                   painter: SpeedProfilePainter(stats.speedProfile),
-                  child: const SizedBox.expand(),
+                  points: stats.speedPoints,
+                  valueLabel: (i) =>
+                      '${shownSpeeds[i].toStringAsFixed(1).replaceAll('.', ',')} km/h',
+                  color: const Color(0xFF60a5fa),
+                  probe: probe,
                 ),
               ),
             ),

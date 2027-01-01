@@ -2,8 +2,68 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
 
 import 'elevation_stats.dart';
+
+/// Place l'étiquette « ALT MAX » au-dessus du sommet sans recouvrir celles du
+/// départ (coin gauche) ni de l'arrivée (coin droit). Elle glisse d'abord de
+/// côté ; s'il n'y a pas la place entre les deux, elle passe dessous, et la
+/// courbe descend d'autant ([curveShift]).
+({double left, double curveShift}) placeMaxBadge({
+  required double peakX,
+  required double badgeWidth,
+  required double chartWidth,
+  required Size startBadge,
+  required Size arrivalBadge,
+}) {
+  const edge = 2.0, gap = 4.0;
+  final centered = peakX - badgeWidth / 2;
+  final minLeft = edge + startBadge.width + gap;
+  final maxLeft = chartWidth - edge - arrivalBadge.width - gap - badgeWidth;
+  if (minLeft <= maxLeft) {
+    return (left: centered.clamp(minLeft, maxLeft), curveShift: 0);
+  }
+  return (
+    left: centered.clamp(edge, math.max(edge, chartWidth - badgeWidth - edge)),
+    curveShift: math.max(startBadge.height, arrivalBadge.height) + gap,
+  );
+}
+
+/// Où et quand se situe une valeur des graphiques : de quoi la retrouver sur la
+/// carte.
+class ProfilePoint {
+  final LatLng at;
+  final double distanceMeters;
+  final DateTime time;
+
+  const ProfilePoint({required this.at, required this.distanceMeters, required this.time});
+
+  /// « 12,4 km · 13:05 »
+  String get label {
+    final t = time.toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final km = (distanceMeters / 1000).toStringAsFixed(1).replaceAll('.', ',');
+    return '$km km · ${two(t.hour)}:${two(t.minute)}';
+  }
+}
+
+/// Moyenne glissante (fenêtre 5) : la vitesse brute entre deux fixes GPS est trop
+/// bruitée pour être montrée telle quelle.
+List<double> smoothSpeeds(List<double> data) {
+  const w = 5;
+  final out = <double>[];
+  for (var i = 0; i < data.length; i++) {
+    final lo = (i - w ~/ 2).clamp(0, data.length - 1);
+    final hi = (i + w ~/ 2).clamp(0, data.length - 1);
+    var sum = 0.0;
+    for (var j = lo; j <= hi; j++) {
+      sum += data[j];
+    }
+    out.add(sum / (hi - lo + 1));
+  }
+  return out;
+}
 
 /// Statistiques dérivées d'un ride, recalculées côté web.
 ///
@@ -22,6 +82,9 @@ import 'elevation_stats.dart';
 class RideStats {
   /// Série d'altitudes (m), dans l'ordre chronologique.
   final List<double> altProfile;
+
+  /// Point du tracé de chaque valeur d'[altProfile], au même rang.
+  final List<ProfilePoint> altPoints;
   final double dPlus;
   final double dMinus;
   final double? altStart;
@@ -29,17 +92,22 @@ class RideStats {
 
   /// Série de vitesses (km/h) entre points consécutifs.
   final List<double> speedProfile;
+
+  /// Point du tracé de chaque valeur de [speedProfile], au même rang.
+  final List<ProfilePoint> speedPoints;
   final double avgSpeedKmh;
   final Duration movingTime;
   final Duration stoppedTime;
 
   const RideStats({
     required this.altProfile,
+    required this.altPoints,
     required this.dPlus,
     required this.dMinus,
     required this.altStart,
     required this.altEnd,
     required this.speedProfile,
+    required this.speedPoints,
     required this.avgSpeedKmh,
     required this.movingTime,
     required this.stoppedTime,
@@ -47,11 +115,13 @@ class RideStats {
 
   static const empty = RideStats(
     altProfile: [],
+    altPoints: [],
     dPlus: 0,
     dMinus: 0,
     altStart: null,
     altEnd: null,
     speedProfile: [],
+    speedPoints: [],
     avgSpeedKmh: 0,
     movingTime: Duration.zero,
     stoppedTime: Duration.zero,
@@ -84,6 +154,9 @@ class RideStats {
   /// [distanceMeters] / [duration] sont les valeurs déjà affichées par la page :
   /// on en dérive la vitesse moyenne plutôt que de la recalculer, pour qu'elle
   /// reste cohérente avec la distance et la durée montrées juste à côté.
+  /// [duration] est le chrono de l'app : pauses déduites, arrêts courts compris.
+  /// [elapsed] est le temps écoulé du départ à l'arrivée ; le temps en mouvement
+  /// ne dépasse jamais aucun des deux.
   /// [altitudeOffsetMeters] : décalage GPS ↔ niveau de la mer établi par l'app à
   /// la sauvegarde (le GPS mesure au-dessus de l'ellipsoïde WGS84, ~50 m trop
   /// haut en Ariège). Sans lui, le live afficherait des altitudes différentes de
@@ -92,6 +165,7 @@ class RideStats {
     List<RideSample> samples, {
     required double distanceMeters,
     required Duration duration,
+    Duration? elapsed,
     double? altitudeOffsetMeters,
   }) {
     if (samples.length < 2) return empty;
@@ -101,17 +175,32 @@ class RideStats {
     // point transformait le bruit GPS en dénivelé — un col de 990 m rendait
     // +2796 m de D+. Le profil tracé est la série filtrée, pas les mesures.
     final elevSamples = <ElevationSample>[];
-    for (final s in samples) {
+    final altPoints = <ProfilePoint>[];
+    var travelled = 0.0;
+    final distances = [
+      for (var i = 0; i < samples.length; i++)
+        i == 0
+            ? 0.0
+            : travelled += _haversineMeters(
+                samples[i - 1].lat, samples[i - 1].lng, samples[i].lat, samples[i].lng),
+    ];
+    ProfilePoint pointAt(int i) => ProfilePoint(
+        at: LatLng(samples[i].lat, samples[i].lng),
+        distanceMeters: distances[i],
+        time: samples[i].time!);
+    for (final (i, s) in samples.indexed) {
       final alt = s.altitude;
       final t = s.time;
       if (alt == null || t == null) continue;
       elevSamples.add(ElevationSample(t, alt));
+      altPoints.add(pointAt(i));
     }
     final elev =
         computeElevationStats(elevSamples).shifted(altitudeOffsetMeters);
     final alts = elev.smoothed;
 
     final speeds = <double>[];
+    final speedPoints = <ProfilePoint>[];
     var moving = Duration.zero;
     for (var i = 1; i < samples.length; i++) {
       final prev = samples[i - 1];
@@ -125,25 +214,29 @@ class RideStats {
       final kmh = (meters / (step.inMilliseconds / 1000)) * 3.6;
       if (kmh < 0 || kmh >= _kMaxPlausibleKmh) continue;
       speeds.add(kmh);
+      speedPoints.add(pointAt(i));
       if (kmh > _kMovingThresholdKmh) moving += step;
     }
 
-    // Le temps à l'arrêt se déduit de la durée affichée (et non de la somme des
-    // intervalles) : les deux valeurs se recomposent alors exactement en la durée
-    // que l'utilisateur voit juste au-dessus.
-    if (moving > duration) moving = duration;
-    final stopped = duration - moving;
+    // Le temps à l'arrêt se déduit du chrono (et non de la somme des intervalles).
+    // Le chrono peut dépasser de quelques secondes le temps écoulé, mesuré, lui,
+    // au dernier point GPS reçu : on retient le plus court des deux.
+    final total = elapsed != null && elapsed < duration ? elapsed : duration;
+    if (moving > total) moving = total;
+    final stopped = total - moving;
 
     final hours = duration.inMilliseconds / 3600000;
     final avgSpeedKmh = hours > 0 ? (distanceMeters / 1000) / hours : 0.0;
 
     return RideStats(
       altProfile: alts,
+      altPoints: altPoints,
       dPlus: elev.gain,
       dMinus: elev.loss,
       altStart: elev.altStart,
       altEnd: elev.altEnd,
       speedProfile: speeds,
+      speedPoints: speedPoints,
       avgSpeedKmh: avgSpeedKmh,
       movingTime: moving,
       stoppedTime: stopped,
@@ -223,8 +316,53 @@ class AltitudeProfilePainter extends CustomPainter {
 
     // Espace réservé : en haut pour ALT MAX + badges coins,
     // en bas pour ALT MIN placé sous le point minimum.
-    const topPad = 50.0;
     const botPad = 46.0;
+
+    TextPainter tp(String text, double fs, Color color,
+            {FontWeight fw = FontWeight.w600, double ls = 0}) =>
+        TextPainter(
+          text: TextSpan(
+            text: text,
+            style: TextStyle(fontSize: fs, fontWeight: fw, color: color, letterSpacing: ls),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+
+    var maxIdx = 0, minIdx = 0;
+    for (var i = 1; i < alts.length; i++) {
+      if (alts[i] > alts[maxIdx]) maxIdx = i;
+      if (alts[i] < alts[minIdx]) minIdx = i;
+    }
+
+    // Étiquettes des coins et du sommet, mesurées avant de tracer : leur
+    // placement peut décaler la courbe.
+    const cornerPad = Offset(6, 3.5), cornerGap = 1.5;
+    const mainPad = Offset(8, 5), mainGap = 2.0;
+    String meters(double v) => '${v.toStringAsFixed(0)} m';
+    Size boxOf(TextPainter label, TextPainter value, Offset pad, double gap) => Size(
+        math.max(label.width, value.width) + pad.dx * 2,
+        label.height + gap + value.height + pad.dy * 2);
+    (TextPainter, TextPainter) cornerTexts(String label, double value) => (
+          tp(label, 8, const Color(0xFF777777), ls: 0.3),
+          tp(meters(value), 10, const Color(0xFFCCCCCC), fw: FontWeight.w700),
+        );
+    (TextPainter, TextPainter) mainTexts(String label, int idx, {bool highlighted = false}) => (
+          tp(label, 9,
+              highlighted ? Colors.white.withValues(alpha: 0.92) : const Color(0xFFbbbbbb),
+              ls: 0.3),
+          tp(meters(alts[idx]), 13, Colors.white, fw: FontWeight.bold),
+        );
+    final startTexts = cornerTexts('DÉPART', altStart ?? alts.first);
+    final arrivalTexts = cornerTexts('ARRIVÉE', altEnd ?? alts.last);
+    final maxTexts = mainTexts('ALT MAX', maxIdx, highlighted: true);
+    final maxPlace = placeMaxBadge(
+      peakX: maxIdx / (alts.length - 1) * size.width,
+      badgeWidth: boxOf(maxTexts.$1, maxTexts.$2, mainPad, mainGap).width,
+      chartWidth: size.width,
+      startBadge: boxOf(startTexts.$1, startTexts.$2, cornerPad, cornerGap),
+      arrivalBadge: boxOf(arrivalTexts.$1, arrivalTexts.$2, cornerPad, cornerGap),
+    );
+    final topPad = 50.0 + maxPlace.curveShift;
     final drawH = size.height - topPad - botPad;
 
     double xOf(int i) => i / (alts.length - 1) * size.width;
@@ -262,22 +400,6 @@ class AltitudeProfilePainter extends CustomPainter {
         ..strokeJoin = StrokeJoin.round,
     );
 
-    var maxIdx = 0, minIdx = 0;
-    for (var i = 1; i < alts.length; i++) {
-      if (alts[i] > alts[maxIdx]) maxIdx = i;
-      if (alts[i] < alts[minIdx]) minIdx = i;
-    }
-
-    TextPainter tp(String text, double fs, Color color,
-            {FontWeight fw = FontWeight.w600, double ls = 0}) =>
-        TextPainter(
-          text: TextSpan(
-            text: text,
-            style: TextStyle(fontSize: fs, fontWeight: fw, color: color, letterSpacing: ls),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-
     void drawMarker(double x, double y, {double r = 4.5, double alpha = 1.0}) {
       canvas.drawCircle(Offset(x, y), r, Paint()..color = const Color(0xFF111111));
       canvas.drawCircle(
@@ -302,18 +424,14 @@ class AltitudeProfilePainter extends CustomPainter {
 
     // Badge coin (DÉPART / ARRIVÉE) : ancré au coin, relié au vrai point par un
     // trait discret — priorité visuelle secondaire.
-    void drawCornerBadge(int idx, String label, String value, {required bool isLeft}) {
+    void drawCornerBadge(int idx, (TextPainter, TextPainter) texts, {required bool isLeft}) {
       final px = xOf(idx);
       final py = yOf(alts[idx]);
 
-      final tpL = tp(label, 8, const Color(0xFF777777), ls: 0.3);
-      final tpV = tp(value, 10, const Color(0xFFCCCCCC), fw: FontWeight.w700);
-
-      const hP = 6.0;
-      const vP = 3.5;
-      const lG = 1.5;
-      final bw = math.max(tpL.width, tpV.width) + hP * 2;
-      final bh = tpL.height + lG + tpV.height + vP * 2;
+      final (tpL, tpV) = texts;
+      final vP = cornerPad.dy;
+      const lG = cornerGap;
+      final Size(width: bw, height: bh) = boxOf(tpL, tpV, cornerPad, cornerGap);
       final bx = isLeft ? 2.0 : size.width - bw - 2;
       const by = 2.0;
 
@@ -331,25 +449,18 @@ class AltitudeProfilePainter extends CustomPainter {
     }
 
     // Badge principal (ALT MAX / ALT MIN) — priorité forte, dessiné par-dessus.
-    void drawMainBadge(int idx, String label, String value,
-        {required bool above, bool highlighted = false}) {
+    void drawMainBadge(int idx, (TextPainter, TextPainter) texts,
+        {required bool above, bool highlighted = false, double? left}) {
       final x = xOf(idx);
       final y = yOf(alts[idx]);
 
-      const hP = 8.0;
-      const vP = 5.0;
-      const lG = 2.0;
       const gap = 7.0;
+      final (tpL, tpV) = texts;
+      final vP = mainPad.dy;
+      const lG = mainGap;
+      final Size(width: bw, height: bh) = boxOf(tpL, tpV, mainPad, mainGap);
 
-      final tpL = tp(label, 9,
-          highlighted ? Colors.white.withValues(alpha: 0.92) : const Color(0xFFbbbbbb),
-          ls: 0.3);
-      final tpV = tp(value, 13, Colors.white, fw: FontWeight.bold);
-
-      final bw = math.max(tpL.width, tpV.width) + hP * 2;
-      final bh = tpL.height + lG + tpV.height + vP * 2;
-
-      final bx = (x - bw / 2).clamp(2.0, math.max(2.0, size.width - bw - 2)).toDouble();
+      final bx = left ?? (x - bw / 2).clamp(2.0, math.max(2.0, size.width - bw - 2)).toDouble();
       final by = (above
               ? (y - 4.5 - gap - bh).clamp(0.0, math.max(0.0, size.height - bh - 2))
               : (y + 4.5 + gap).clamp(0.0, math.max(0.0, size.height - bh - 2)))
@@ -364,16 +475,16 @@ class AltitudeProfilePainter extends CustomPainter {
 
       final connY1 = above ? by + bh + 1 : by - 1;
       final connY2 = above ? y - 4.5 : y + 4.5;
-      drawConnector(x, connY1, x, connY2, alpha: highlighted ? 0.55 : 0.35);
+      // Étiquette décalée : le trait part de son bord le plus proche du point.
+      final connX = x.clamp(bx + math.min(8, bw / 2), bx + bw - math.min(8, bw / 2)).toDouble();
+      drawConnector(connX, connY1, x, connY2, alpha: highlighted ? 0.55 : 0.35);
       drawMarker(x, y, alpha: highlighted ? 1.0 : 0.8);
     }
 
-    drawCornerBadge(0, 'DÉPART', '${(altStart ?? alts.first).toStringAsFixed(0)} m', isLeft: true);
-    drawCornerBadge(alts.length - 1, 'ARRIVÉE', '${(altEnd ?? alts.last).toStringAsFixed(0)} m',
-        isLeft: false);
-    drawMainBadge(minIdx, 'ALT MIN', '${alts[minIdx].toStringAsFixed(0)} m', above: false);
-    drawMainBadge(maxIdx, 'ALT MAX', '${alts[maxIdx].toStringAsFixed(0)} m',
-        above: true, highlighted: true);
+    drawCornerBadge(0, startTexts, isLeft: true);
+    drawCornerBadge(alts.length - 1, arrivalTexts, isLeft: false);
+    drawMainBadge(minIdx, mainTexts('ALT MIN', minIdx), above: false);
+    drawMainBadge(maxIdx, maxTexts, above: true, highlighted: true, left: maxPlace.left);
   }
 
   @override
@@ -389,28 +500,11 @@ class SpeedProfilePainter extends CustomPainter {
 
   const SpeedProfilePainter(this.speeds);
 
-  /// Moyenne glissante (fenêtre 5) : la vitesse brute entre deux fixes GPS est
-  /// trop bruitée pour être tracée telle quelle.
-  List<double> _smooth(List<double> data) {
-    const w = 5;
-    final out = <double>[];
-    for (var i = 0; i < data.length; i++) {
-      final lo = (i - w ~/ 2).clamp(0, data.length - 1);
-      final hi = (i + w ~/ 2).clamp(0, data.length - 1);
-      var sum = 0.0;
-      for (var j = lo; j <= hi; j++) {
-        sum += data[j];
-      }
-      out.add(sum / (hi - lo + 1));
-    }
-    return out;
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     if (speeds.length < 2) return;
 
-    final smoothed = _smooth(speeds);
+    final smoothed = smoothSpeeds(speeds);
 
     // Le pic local sert TOUJOURS de référence d'échelle → le max est toujours en haut.
     final peak = smoothed.reduce(math.max).clamp(1.0, 300.0);
