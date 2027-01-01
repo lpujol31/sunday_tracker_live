@@ -5,33 +5,58 @@ import 'package:latlong2/latlong.dart';
 import 'live_status.dart';
 
 enum GuardianState {
+  /// « Tout va bien ? » est affiché sur le téléphone, le délai court.
+  asking,
+
   /// Immobile, et aucune réponse à « Tout va bien ? » dans le délai.
   alerted,
 
-  /// « Je vais bien » après une alerte.
-  cleared,
+  /// A répondu que tout va bien, avant ou après une alerte.
+  ok,
 }
 
 /// Ange gardien de l'app mobile, publié dans `ride_json['guardian']` pendant le
-/// direct : {state: alerted|cleared, since, alertedAt, clearedAt}.
+/// direct : {state: asking|answered|alerted|cleared, since, askedAt, deadline,
+/// answeredAt, answer: ok|moved|paused, alertedAt, clearedAt}.
 class GuardianNotice {
   final GuardianState state;
 
-  /// Heure de l'alerte, ou de la réponse positive.
+  /// Heure de la question, de la réponse ou de l'alerte.
   final DateTime? at;
   final DateTime? stillSince;
 
-  const GuardianNotice({required this.state, this.at, this.stillSince});
+  /// Délai dépassé sans nouvelle du téléphone : sans doute éteint ou hors réseau, il
+  /// n'a pu envoyer ni réponse ni alerte.
+  final bool silent;
 
-  /// Null pour un état que cette page ne connaît pas : annoncer « tout va bien »
-  /// par défaut serait dangereux.
-  static GuardianNotice? parse(Object? raw) {
+  const GuardianNotice({
+    required this.state, this.at, this.stillSince, this.silent = false,
+  });
+
+  /// Temps laissé au téléphone, après l'heure limite, pour envoyer la suite.
+  static const Duration _grace = Duration(minutes: 1);
+
+  /// [now] : heure à laquelle [raw] a été reçu. Ne pas la faire avancer ensuite :
+  /// une page qui perd sa propre connexion conclurait à tort à une absence de
+  /// réponse.
+  ///
+  /// Null pour une question close en repartant ou en se mettant en pause : rien
+  /// n'est confirmé, et le statut de la sortie le montre déjà. Null aussi pour un
+  /// état inconnu : annoncer « tout va bien » par défaut serait dangereux.
+  static GuardianNotice? parse(Object? raw, DateTime now) {
     if (raw is! Map) return null;
     DateTime? time(String key) => DateTime.tryParse('${raw[key]}');
+    final deadline = time('deadline');
     return switch (raw['state']) {
+      'asking' when deadline != null && now.isAfter(deadline.add(_grace)) =>
+        GuardianNotice(
+            state: GuardianState.alerted, at: deadline, stillSince: time('since'), silent: true),
+      'asking' => GuardianNotice(state: GuardianState.asking, at: time('askedAt')),
+      'answered' when raw['answer'] == 'ok' =>
+        GuardianNotice(state: GuardianState.ok, at: time('answeredAt')),
       'alerted' => GuardianNotice(
           state: GuardianState.alerted, at: time('alertedAt'), stillSince: time('since')),
-      'cleared' => GuardianNotice(state: GuardianState.cleared, at: time('clearedAt')),
+      'cleared' => GuardianNotice(state: GuardianState.ok, at: time('clearedAt')),
       _ => null,
     };
   }
@@ -41,7 +66,7 @@ class GuardianNotice {
   /// déplacement suivant.
   bool isVisible({required bool finished, required Standstill? standstill}) {
     if (finished) return false;
-    if (state == GuardianState.alerted) return true;
+    if (state != GuardianState.ok) return true;
     final answeredAt = at;
     return answeredAt != null &&
         !(standstill != null && standstill.since.isAfter(answeredAt));
@@ -50,7 +75,8 @@ class GuardianNotice {
 
 String _hhmm(DateTime at) => DateFormat('HH:mm').format(at.toLocal());
 
-/// Bandeau rouge d'alerte, ou ligne verte discrète une fois l'alerte levée.
+/// Bandeau rouge d'alerte, ou ligne discrète : neutre pendant la question, verte
+/// après une réponse positive.
 class GuardianBanner extends StatelessWidget {
   final GuardianNotice notice;
   final LatLng? position;
@@ -71,23 +97,25 @@ class GuardianBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) => switch (notice.state) {
     GuardianState.alerted => _alert(),
-    GuardianState.cleared => _cleared(),
+    GuardianState.asking => _line(
+        Icons.help_outline, const Color(0xFFCBD5E1), 'On lui a demandé si tout va bien'),
+    GuardianState.ok => _line(Icons.check_circle_outline, const Color(0xFF86EFAC),
+        'A confirmé que tout va bien à ${_hhmm(notice.at!)}'),
   };
 
-  Widget _cleared() => Container(
+  Widget _line(IconData icon, Color color, String text) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
     decoration: BoxDecoration(
-      color: const Color(0xFF12261A).withValues(alpha: 0.92),
+      color: Color.alphaBlend(color.withValues(alpha: 0.13), const Color(0xF0101214)),
       borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: const Color(0xFF4ADE80).withValues(alpha: 0.45)),
+      border: Border.all(color: color.withValues(alpha: 0.45)),
     ),
     child: Row(mainAxisSize: MainAxisSize.min, children: [
-      const Icon(Icons.check_circle_outline, color: Color(0xFF4ADE80), size: 16),
+      Icon(icon, color: color, size: 16),
       const SizedBox(width: 7),
       Flexible(
-        child: Text('A confirmé que tout va bien à ${_hhmm(notice.at!)}',
-            style: const TextStyle(
-                color: Color(0xFF86EFAC), fontSize: 13, fontWeight: FontWeight.w600)),
+        child: Text(text,
+            style: TextStyle(color: color, fontSize: 13, fontWeight: FontWeight.w600)),
       ),
     ]),
   );
@@ -119,6 +147,8 @@ class GuardianBanner extends StatelessWidget {
             since == null ? 'Essaie de l\'appeler' : 'Immobile depuis ${_hhmm(since)}, essaie de l\'appeler',
             style: _detail,
           ),
+          if (notice.silent)
+            const Text('Son téléphone est peut-être hors réseau', style: _detail),
           if (here != null && hereAt != null)
             // Une seule ligne : des coordonnées coupées se dictent mal.
             FittedBox(

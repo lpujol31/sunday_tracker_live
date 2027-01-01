@@ -339,7 +339,8 @@ class _LivePageState extends State<LivePage> {
   LatLng? _savedCenter;
 
   Timer? refreshTimer;
-  int refreshIntervalSeconds = 30;
+  /// Une alerte de l'ange gardien doit s'afficher en moins de 30 s.
+  int refreshIntervalSeconds = 15;
 
   final shareCode = Uri.base.queryParameters['code'];
 
@@ -1524,7 +1525,7 @@ class _LivePageState extends State<LivePage> {
       GuardianNotice? parsedGuardian;
       try {
         final rideJson = session['ride_json'] as Map<String, dynamic>?;
-        parsedGuardian = GuardianNotice.parse(rideJson?['guardian']);
+        parsedGuardian = GuardianNotice.parse(rideJson?['guardian'], DateTime.now());
         final rawWaypoints = rideJson?['waypoints'] as List<dynamic>?;
         if (rawWaypoints != null) {
           parsedCheckpoints = rawWaypoints

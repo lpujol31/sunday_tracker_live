@@ -17,7 +17,7 @@ void main() {
       await tester.pumpAndSettle();
       for (final title in ['En mouvement', 'À l\'arrêt', 'Ride en pause', 'Plus de signal',
                            'Ride en cours', 'Pas de nouvelle position', 'Signal faible',
-                           'Batterie faible', 'Page non actualisée', 'Tout va bien']) {
+                           'Batterie faible', 'Page non actualisée', 'Question posée', 'Tout va bien']) {
         expect(find.text(title), findsOneWidget);
       }
       for (final text in tester.widgetList<Text>(
