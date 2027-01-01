@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 
 import 'live_status.dart';
 import 'live_styles.dart';
-import 'trace_overlay.dart';
 
 /// Ouvre la fiche « Comprendre le suivi », destinée à qui regarde un direct.
-void showLiveHelp(BuildContext context) {
+/// [state] : statut affiché, mis en évidence dans la liste.
+void showLiveHelp(BuildContext context, LiveState state) {
   showModalBottomSheet(
     context: context,
     isScrollControlled: true,
@@ -14,15 +14,16 @@ void showLiveHelp(BuildContext context) {
         maxWidth: 560, maxHeight: MediaQuery.sizeOf(context).height * 0.88),
     shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-    builder: (_) => const LiveHelp(),
+    builder: (_) => LiveHelp(state: state),
   );
 }
 
 /// Bouton « ? ». L'icône se cale en haut à droite ou au centre d'une zone
 /// tactile de 48 px.
 class LiveHelpButton extends StatelessWidget {
+  final LiveState state;
   final Alignment alignment;
-  const LiveHelpButton({super.key, this.alignment = Alignment.center});
+  const LiveHelpButton({super.key, required this.state, this.alignment = Alignment.center});
 
   @override
   Widget build(BuildContext context) => Tooltip(
@@ -34,7 +35,7 @@ class LiveHelpButton extends StatelessWidget {
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () => showLiveHelp(context),
+          onTap: () => showLiveHelp(context, state),
           child: SizedBox(
             width: 48, height: 48,
             child: Align(
@@ -48,10 +49,15 @@ class LiveHelpButton extends StatelessWidget {
   );
 }
 
-/// Les durées viennent des seuils de live_status.dart, et les pastilles de
-/// live_styles.dart : la fiche suit la page.
+/// Légende : chaque étiquette telle que la page l'affiche, et son sens. Les
+/// durées, icônes et couleurs viennent de la page : la fiche la suit.
 class LiveHelp extends StatelessWidget {
-  const LiveHelp({super.key});
+  final LiveState state;
+  const LiveHelp({super.key, required this.state});
+
+  static const _green = Color(0xFF4ADE80);
+  static const _yellow = Color(0xFFFACC15);
+  static const _red = Color(0xFFF87171);
 
   @override
   Widget build(BuildContext context) {
@@ -61,7 +67,7 @@ class LiveHelp extends StatelessWidget {
     return SafeArea(
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 8, 0),
+          padding: const EdgeInsets.fromLTRB(20, 6, 8, 0),
           child: Row(children: [
             const Expanded(
               child: Text('Comprendre le suivi',
@@ -77,47 +83,23 @@ class LiveHelp extends StatelessWidget {
         ),
         Flexible(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              _section('Statut'),
-              _state(LiveState.moving, 'En mouvement', 'Le téléphone se déplace.'),
-              _state(LiveState.stopped, 'À l\'arrêt',
-                  'Pas de déplacement depuis $still min ou plus, mais le téléphone a '
-                  'donné signe de vie récemment. Le plus souvent, une simple halte.'),
-              _state(LiveState.paused, 'Ride en pause',
-                  'La sortie a été mise en pause sur le téléphone.'),
-              _state(LiveState.noSignal, 'Plus de signal',
-                  'Le téléphone ne répond plus depuis $lost min : zone sans réseau, '
-                  'téléphone éteint… Ce n\'est pas forcément un problème. Le tracé se '
-                  'complète au retour du réseau.'),
-              _state(LiveState.noNews, 'Pas de nouvelle position',
-                  'Rien reçu depuis $lost min. La personne est à l\'arrêt ou hors '
-                  'réseau : on ne peut pas savoir.'),
-              _section('Indicateurs'),
-              _row(Icons.place, const Color(0xFFD946EF), 'Dernière position',
-                  'L\'âge du dernier point GPS. Il augmente pendant un arrêt : c\'est normal.'),
-              _row(Icons.signal_cellular_alt, const Color(0xFF4ADE80), 'Signal',
-                  'Reçu : contact avec le téléphone il y a moins de $weak min. '
-                  'Faible : entre $weak et $lost min.'),
-              _row(Icons.battery_std, const Color(0xFF4ADE80), 'Batterie',
-                  'Celle du téléphone suivi. Alerte rouge sous $kLowBatteryPercent %.'),
-              _section('Carte'),
-              _item(
-                Container(
-                  width: 20, height: 6,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(3),
-                    gradient: const LinearGradient(colors: kTraceGradient),
-                  ),
-                ),
-                'Tracé',
-                'De l\'orange (départ) au violet (dernière position). Les flèches '
-                'donnent le sens. La page se met à jour toute seule.',
-              ),
-              _section('Alerte'),
-              _row(Icons.warning_amber_rounded, const Color(0xFFEF5350), 'Bandeau rouge',
-                  'Longue immobilité, et aucune réponse à la question « Tout va bien ? » '
-                  'posée par le téléphone. Dans ce cas, il faut appeler la personne.'),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              _heading('Le téléphone répond'),
+              _state(LiveState.moving, 'En mouvement', 'Avance en ce moment'),
+              _state(LiveState.stopped, 'À l\'arrêt', 'Immobile depuis $still min'),
+              _state(LiveState.paused, 'Ride en pause', 'Pause sur le téléphone'),
+              _state(LiveState.inProgress, 'Ride en cours', 'Pas encore parti'),
+              _heading('Sans nouvelles ou à surveiller'),
+              _state(LiveState.noSignal, 'Plus de signal', 'Hors réseau ou éteint'),
+              _state(LiveState.noNews, 'Pas de nouvelle position', 'Arrêt ou hors réseau'),
+              _state(LiveState.outdated, 'Page non actualisée', 'Vérifie ta connexion'),
+              _row(Icons.signal_cellular_alt, _yellow, 'Signal faible', 'Silence de $weak à $lost min'),
+              _row(Icons.battery_alert, _red, 'Batterie faible', 'Moins de $kLowBatteryPercent %'),
+              _heading('Ange gardien'),
+              _row(Icons.warning_amber_rounded, const Color(0xFFC62828), 'Alerte',
+                  'Immobile et sans réponse : appelle', full: true),
+              _row(Icons.check_circle_outline, _green, 'Tout va bien', 'Confirmé après une alerte'),
             ]),
           ),
         ),
@@ -125,31 +107,51 @@ class LiveHelp extends StatelessWidget {
     );
   }
 
-  Widget _section(String title) => Padding(
-    padding: const EdgeInsets.only(top: 14, bottom: 2),
+  Widget _heading(String title) => Container(
+    margin: const EdgeInsets.fromLTRB(8, 10, 8, 3),
+    padding: const EdgeInsets.only(bottom: 4),
+    decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: Colors.white12))),
     child: Text(title,
-        style: const TextStyle(color: Colors.white54, fontSize: 13, fontWeight: FontWeight.w700)),
+        style: const TextStyle(color: Colors.white60, fontSize: 13, fontWeight: FontWeight.w700)),
   );
 
-  Widget _state(LiveState state, String title, String text) =>
-      _row(liveStateIcon(state), liveStateColor(state), title, text);
+  Widget _state(LiveState s, String label, String text) =>
+      _row(liveStateIcon(s), liveStateColor(s), label, text, current: s == state);
 
-  Widget _row(IconData icon, Color color, String title, String text) =>
-      _item(Icon(icon, color: color, size: 20), title, text);
-
-  Widget _item(Widget leading, String title, String text) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 7),
-    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      SizedBox(width: 20, height: 20, child: Center(child: leading)),
-      const SizedBox(width: 12),
-      Expanded(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(title,
-              style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 2),
-          Text(text, style: const TextStyle(color: Colors.white70, fontSize: 13.5, height: 1.4)),
-        ]),
+  Widget _row(IconData icon, Color color, String label, String text,
+      {bool current = false, bool full = false}) {
+    final ink = full ? Colors.white : color;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: current ? Colors.white.withValues(alpha: 0.1) : null,
+        borderRadius: BorderRadius.circular(12),
       ),
-    ]),
-  );
+      child: LayoutBuilder(builder: (context, box) => Row(children: [
+        Container(
+          constraints: BoxConstraints(maxWidth: box.maxWidth * 0.72),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: full ? color : color.withValues(alpha: 0.13),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: full ? color : color.withValues(alpha: 0.5)),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, color: ink, size: 13),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(label,
+                  style: TextStyle(color: ink, fontSize: 13, fontWeight: FontWeight.w700)),
+            ),
+          ]),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(text,
+              textAlign: TextAlign.right,
+              style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.25)),
+        ),
+      ])),
+    );
+  }
 }

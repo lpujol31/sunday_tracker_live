@@ -19,6 +19,10 @@ enum LiveState {
 
   /// Silence d'un téléphone qui transmet `last_contact_at` : il est injoignable.
   noSignal,
+
+  /// La page elle-même ne reçoit plus rien (connexion de qui regarde, ou
+  /// actualisation coupée) : le silence ne dit rien du téléphone.
+  outdated,
   finished,
   unknown,
 }
@@ -35,6 +39,10 @@ const Duration kSignalLostAfter = Duration(minutes: 5);
 /// vie toutes les 60 à 120 s et la page interroge toutes les 30 s : à 2 min,
 /// l'indicateur clignoterait sur un signal normal.
 const Duration kSignalWeakAfter = Duration(minutes: 3);
+
+/// Sans chargement réussi depuis ce délai, la page est périmée. Supérieur au plus
+/// long intervalle d'actualisation (60 s), y compris pour un onglet en veille.
+const Duration kPageOutdatedAfter = Duration(minutes: 3);
 
 /// Rayon dans lequel les écarts du GPS ne comptent pas comme un déplacement.
 const double kGpsDriftMeters = 25;
@@ -96,16 +104,21 @@ Standstill? standstillOf(List<(DateTime, LatLng)> fixes) {
 
 /// [status] : colonne `safety_sessions.status`. [lastContact] : cf.
 /// [lastContactOf]. [reportsContact] : `last_contact_at` est renseigné.
+/// [loadedAt] : dernier chargement réussi de la page.
 LiveState liveStateOf({
   required String status,
   required DateTime? lastContact,
   required bool reportsContact,
   required Standstill? standstill,
+  required DateTime? loadedAt,
   required DateTime now,
 }) {
   if (status == 'finished') return LiveState.finished;
   if (lastContact == null || (status != 'in_progress' && status != 'paused')) {
     return LiveState.unknown;
+  }
+  if (loadedAt != null && now.difference(loadedAt) >= kPageOutdatedAfter) {
+    return LiveState.outdated;
   }
   if (now.difference(lastContact) >= kSignalLostAfter) {
     return reportsContact ? LiveState.noSignal : LiveState.noNews;
@@ -119,7 +132,7 @@ LiveState liveStateOf({
 /// Indicateur de signal, dérivé de l'état pour ne jamais le contredire.
 SignalLevel signalLevelOf(LiveState state, Duration contactAge) => switch (state) {
   LiveState.noSignal => SignalLevel.lost,
-  LiveState.noNews => SignalLevel.undetermined,
+  LiveState.noNews || LiveState.outdated => SignalLevel.undetermined,
   _ => contactAge < kSignalWeakAfter ? SignalLevel.good : SignalLevel.weak,
 };
 

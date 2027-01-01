@@ -142,6 +142,11 @@ class SharedHistory {
   String? initialId(String? requested) =>
       byId(requested)?.id ?? byId(liveId)?.id ?? (rides.isEmpty ? null : rides.first.id);
 
+  SharedHistory without(String? id) => SharedHistory(
+        rides: [for (final r in rides) if (r.id != id) r],
+        liveId: liveId == id ? null : liveId,
+      );
+
   /// Sortie précédente dans le temps (flèche ‹).
   String? olderThan(String? id) {
     final i = _indexOf(id);
@@ -307,11 +312,15 @@ class RideHistoryList extends StatelessWidget {
   final String? selectedId;
   final ValueChanged<String> onSelect;
 
+  /// Faux dans une page qui défile déjà.
+  final bool scrollable;
+
   const RideHistoryList({
     super.key,
     required this.history,
     required this.selectedId,
     required this.onSelect,
+    this.scrollable = true,
   });
 
   @override
@@ -324,6 +333,7 @@ class RideHistoryList extends StatelessWidget {
         type: MaterialType.transparency,
         child: ListView.builder(
           shrinkWrap: true,
+          physics: scrollable ? null : const NeverScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(10, 6, 10, 12),
           itemCount: rides.length,
           itemBuilder: (context, i) {

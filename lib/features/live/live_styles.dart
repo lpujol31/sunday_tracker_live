@@ -28,6 +28,7 @@ IconData liveStateIcon(LiveState state) => switch (state) {
   LiveState.paused => Icons.pause_circle,
   LiveState.noNews => Icons.schedule,
   LiveState.noSignal => Icons.signal_cellular_off,
+  LiveState.outdated => Icons.sync_problem,
   LiveState.finished => Icons.check_circle,
   LiveState.unknown => Icons.help,
 };
@@ -37,7 +38,7 @@ Color liveStateColor(LiveState state) => switch (state) {
   LiveState.moving || LiveState.inProgress => const Color(0xFF8B5CF6),
   LiveState.stopped => const Color(0xFFA8B3C4),
   LiveState.paused => const Color(0xFFFACC15),
-  LiveState.noNews => const Color(0xFFFB923C),
+  LiveState.noNews || LiveState.outdated => const Color(0xFFFB923C),
   LiveState.noSignal => const Color(0xFFEF4444),
   LiveState.finished => const Color(0xFF4CAF50),
   LiveState.unknown => Colors.grey,

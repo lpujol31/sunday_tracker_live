@@ -20,6 +20,7 @@ LiveState _state(
   String status = 'in_progress',
   num? reported,
   List<num> pauseEvents = const [],
+  num loaded = 0,
 }) => liveStateOf(
   status: status,
   lastContact: lastContactOf(
@@ -29,6 +30,7 @@ LiveState _state(
       now: _now),
   reportsContact: reported != null,
   standstill: standstillOf(fixes),
+  loadedAt: _ago(loaded),
   now: _now,
 );
 
@@ -105,6 +107,19 @@ void main() {
       expect(_state(before), LiveState.noNews);
       expect(_state(_ride(points: 80)), LiveState.moving);
     });
+  });
+
+  test('page non actualisée : le silence n\'est pas imputé au téléphone', () {
+    for (final reported in [null, 6]) {
+      for (final status in ['in_progress', 'paused']) {
+        expect(_state(_ride(until: 6), status: status, reported: reported, loaded: 3),
+            LiveState.outdated);
+      }
+    }
+    // L'intervalle le plus long (60 s) ne suffit pas à la déclarer périmée.
+    expect(_state(_ride(until: 1), reported: 1, loaded: 1), LiveState.moving);
+    expect(_state(_ride(until: 6), status: 'finished', loaded: 60), LiveState.finished);
+    expect(signalLevelOf(LiveState.outdated, _m * 6), SignalLevel.undetermined);
   });
 
   group('déplacement réel', () {

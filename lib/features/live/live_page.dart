@@ -16,11 +16,13 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'collapsible_panel.dart';
 import 'endpoint_markers.dart';
+import 'live_guardian.dart';
 import 'live_help.dart';
 import 'live_status.dart';
 import 'live_styles.dart';
 import 'map_fit.dart';
 import 'ride_stats.dart';
+import 'ride_unavailable.dart';
 import 'shared_rides.dart';
 import 'stats_section.dart';
 import 'trace_overlay.dart';
@@ -272,9 +274,17 @@ class _LivePageState extends State<LivePage> {
   /// les altitudes restent brutes des deux côtés, donc cohérentes.
   double? _altitudeOffsetMeters;
 
-  /// Ange gardien de l'app mobile (ride_json['guardian'] pendant le direct) :
-  /// {state: alerted|cleared, since, alertedAt, clearedAt}. Null = rien.
-  Map<String, dynamic>? _guardianAlert;
+  GuardianNotice? _guardianNotice;
+
+  /// Ce que l'ange gardien a à dire en ce moment. Null = rien.
+  GuardianNotice? get _guardian {
+    final notice = _guardianNotice;
+    return notice != null && notice.isVisible(finished: _isFinished, standstill: _standstill)
+        ? notice
+        : null;
+  }
+
+  bool get _isAlerted => _guardian?.state == GuardianState.alerted;
 
   double _totalDistanceMeters = 0;
   Duration _rideDuration = Duration.zero;
@@ -296,6 +306,9 @@ class _LivePageState extends State<LivePage> {
   /// Heures de pause et de reprise du direct.
   List<DateTime> _pauseEvents = const [];
   Standstill? _standstill;
+  /// Dernier chargement réussi : au-delà de quelques minutes, c'est la page qui
+  /// est en retard, pas forcément le téléphone.
+  DateTime? _loadedAt;
 
   MapController mapController = MapController();
 
@@ -412,7 +425,7 @@ class _LivePageState extends State<LivePage> {
   void _startTicker() {
     _tickerTimer?.cancel();
     _tickerTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (lastUpdate == null) return;
+      if (lastUpdate == null || errorMessage != null) return;
       // L'âge de la position avance même si rien n'arrive, et avec lui l'état.
       _updateDocumentMeta();
       setState(() {});
@@ -438,7 +451,7 @@ class _LivePageState extends State<LivePage> {
   LiveState get _liveState => liveStateOf(
       status: rideStatus, lastContact: _lastContact,
       reportsContact: _reportedContact != null,
-      standstill: _standstill, now: DateTime.now());
+      standstill: _standstill, loadedAt: _loadedAt, now: DateTime.now());
 
   SignalLevel get _signalLevel {
     final contact = _lastContact;
@@ -461,8 +474,8 @@ class _LivePageState extends State<LivePage> {
   List<Widget> _buildLiveIndicators() => [
     if (_batteryLevel != null) _buildBatteryChip(_batteryLevel!, large: true),
     if (_signalLevel == SignalLevel.undetermined)
-      const Text('À l\'arrêt ou hors réseau',
-          style: TextStyle(color: Colors.white70, fontSize: 13.5, fontWeight: FontWeight.w500))
+      Text(_getSignalLabel(),
+          style: const TextStyle(color: Colors.white70, fontSize: 13.5, fontWeight: FontWeight.w500))
     else
       _buildSignalIndicator(large: true),
   ];
@@ -479,7 +492,7 @@ class _LivePageState extends State<LivePage> {
       // Sur les fonds clairs, le texte passe en sombre — le blanc y serait
       // illisible.
       final onColor = switch (state) {
-        LiveState.paused || LiveState.noNews => const Color(0xFF231705),
+        LiveState.paused || LiveState.noNews || LiveState.outdated => const Color(0xFF231705),
         LiveState.stopped => const Color(0xFF0F172A),
         _ => Colors.white,
       };
@@ -537,6 +550,7 @@ class _LivePageState extends State<LivePage> {
 
   void startAutoRefresh() {
     refreshTimer?.cancel();
+    refreshTimer = null;
     // Pas de polling si le ride est terminé ou si l'intervalle est désactivé
     if (refreshIntervalSeconds == 0 || _isFinished) return;
     refreshTimer = Timer.periodic(
@@ -550,13 +564,61 @@ class _LivePageState extends State<LivePage> {
     startAutoRefresh();
   }
 
-  void _stopPollingIfFinished() {
-    if (_isFinished) {
-      refreshTimer?.cancel();
-      refreshTimer = null;
-      _tickerTimer?.cancel();
-      _tickerTimer = null;
+  void _stopTimers() {
+    refreshTimer?.cancel();
+    refreshTimer = null;
+    _tickerTimer?.cancel();
+    _tickerTimer = null;
+  }
+
+  /// Le suivi périodique ne tourne que pour une sortie en cours.
+  void _syncTimers() {
+    if (_isFinished) return _stopTimers();
+    if (_tickerTimer == null) _startTicker();
+    if (refreshTimer == null) startAutoRefresh();
+  }
+
+  /// Remplace la carte par un écran d'erreur. [retry] : la situation peut encore
+  /// s'arranger seule (réseau, premières positions), on continue d'interroger.
+  void _showError(String code, {String? details, bool retry = false}) {
+    if (!retry) {
+      _stopTimers();
+    } else if (refreshTimer == null) {
+      startAutoRefresh();
     }
+    _refreshMenuEntry?.remove();
+    _refreshMenuEntry = null;
+    setState(() {
+      errorMessage = code;
+      errorDetails = details;
+      isLoading = false;
+      isRefreshing = false;
+    });
+    _updateDocumentMeta();
+  }
+
+  /// La sortie [id] n'existe plus, ou n'est plus partagée.
+  Future<void> _showUnavailable(String? id) async {
+    _stopTimers();
+    // Plus rien à afficher : le prochain chargement repart de zéro.
+    _displayedRideId = id;
+    tracePositions = [];
+    lastUpdate = null;
+    rideStatus = 'unknown';
+    _guardianNotice = null;
+    if (_profileSlug != null) {
+      _history = _history.without(id);
+      _showError('unavailable');
+      try {
+        final history = await _fetchHistory();
+        // Une autre sortie a pu être choisie pendant ce temps.
+        if (!mounted || errorMessage != 'unavailable') return;
+        if (history == null) return _showError('unknown_profile');
+        setState(() => _history = history.without(id));
+      } catch (_) {} // la liste déjà connue suffit
+      return;
+    }
+    _showError('unavailable');
   }
 
   Future<void> loadAppVersion() async {
@@ -585,6 +647,7 @@ class _LivePageState extends State<LivePage> {
         // Espaces insécables : « 12 min » ne se coupe pas en fin de ligne.
         '${durationLabel(_positionAge).replaceAll(' ', '\u00A0')}',
     LiveState.noSignal => 'Plus de signal',
+    LiveState.outdated => 'Page non actualisée',
     LiveState.finished => 'Ride terminé',
     LiveState.unknown => 'Statut du ride indisponible',
   };
@@ -600,7 +663,11 @@ class _LivePageState extends State<LivePage> {
     SignalLevel.good => 'Signal reçu',
     SignalLevel.weak => 'Signal faible',
     SignalLevel.lost => 'Signal perdu',
-    SignalLevel.undetermined => 'À l\'arrêt ou hors réseau',
+    SignalLevel.undetermined => _liveState != LiveState.outdated
+        ? 'À l\'arrêt ou hors réseau'
+        : refreshIntervalSeconds == 0
+            ? 'Actualisation désactivée'
+            : 'Vérifie ta connexion internet',
   };
 
   /// [large] : version desktop du volet — barres de réseau plutôt qu'une simple
@@ -1200,19 +1267,22 @@ class _LivePageState extends State<LivePage> {
   }
 
   void _updateDocumentMeta() {
-    final label = getStatusLabel();
-    if (label == _documentTitle) return;
-    _documentTitle = label;
+    final icon = errorMessage != null ? '⚪' : _isAlerted ? '🔴' : switch (_liveState) {
+      LiveState.finished => '🟢',
+      LiveState.moving || LiveState.inProgress => '🔵',
+      LiveState.paused => '🟡',
+      LiveState.noNews || LiveState.outdated => '🟠',
+      LiveState.noSignal => '🔴',
+      LiveState.stopped || LiveState.unknown => '⚪',
+    };
+    final label = errorMessage != null ? _errorTitle
+        : _isAlerted ? 'Alerte : aucune réponse'
+        : getStatusLabel();
+    final title = '$icon $label';
+    if (title == _documentTitle) return;
+    _documentTitle = title;
     try {
-      final icon = switch (_liveState) {
-        LiveState.finished => '🟢',
-        LiveState.moving || LiveState.inProgress => '🔵',
-        LiveState.paused => '🟡',
-        LiveState.noNews => '🟠',
-        LiveState.noSignal => '🔴',
-        LiveState.stopped || LiveState.unknown => '⚪',
-      };
-      html.document.title = '$icon $label';
+      html.document.title = title;
     } catch (_) {}
   }
 
@@ -1318,17 +1388,29 @@ class _LivePageState extends State<LivePage> {
   /// que la nouvelle n'est pas chargée.
   void _selectRide(String id) {
     if (id == _selectedRideId) return;
-    setState(() => _selectedRideId = id);
+    setState(() {
+      _selectedRideId = id;
+      // Depuis un écran d'erreur, il n'y a pas de sortie à garder affichée.
+      if (errorMessage != null) {
+        errorMessage = null;
+        isLoading = true;
+      }
+    });
     loadLastPosition();
   }
 
   /// La sortie demandée n'a pas pu être chargée : on reste sur celle affichée.
-  void _abortRideSwitch() {
-    setState(() { _selectedRideId = _displayedRideId; isRefreshing = false; });
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      content: Text('Impossible de charger cette sortie'),
+  /// [gone] : elle n'existe plus, on la retire aussi de la liste.
+  void _abortRideSwitch({bool gone = false}) {
+    setState(() {
+      if (gone) _history = _history.without(_selectedRideId);
+      _selectedRideId = _displayedRideId;
+      isRefreshing = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(gone ? RideUnavailable.title : 'Impossible de charger cette sortie'),
       behavior: SnackBarBehavior.floating,
-      duration: Duration(seconds: 3),
+      duration: const Duration(seconds: 3),
     ));
   }
 
@@ -1366,7 +1448,7 @@ class _LivePageState extends State<LivePage> {
 
   Future<void> loadLastPosition({bool manual = false}) async {
     if (shareCode == null && _profileSlug == null) {
-      setState(() { errorMessage = 'missing_code'; isLoading = false; });
+      _showError('missing_code');
       return;
     }
     final isInitialLoad = tracePositions.isEmpty;
@@ -1377,31 +1459,34 @@ class _LivePageState extends State<LivePage> {
         final history = await _fetchHistory(allowRetry: true);
         // Un autre chargement a pu aboutir entre-temps (poll de fond).
         if (!mounted || _selectedRideId != null) return;
-        final id = history?.initialId(Uri.base.queryParameters[_rideParam]);
-        if (id == null) {
-          setState(() {
-            errorMessage = history == null ? 'unknown_profile' : 'no_rides';
-            isLoading = false;
-            isRefreshing = false;
-          });
-          return;
+        if (history == null) return _showError('unknown_profile');
+        _history = history;
+        final wanted = Uri.base.queryParameters[_rideParam];
+        if (wanted != null && history.byId(wanted) == null) {
+          _selectedRideId = wanted;
+          return _showUnavailable(wanted);
         }
-        _history = history!;
+        final id = history.initialId(wanted);
+        if (id == null) return _showError('no_rides', retry: true);
         requestedId = _selectedRideId = id;
       }
       final result = await _fetchLiveSession(allowRetry: isInitialLoad || _isSwitchingRide);
       // Réponse d'une sortie quittée entre-temps : elle ne doit rien écraser.
       if (!mounted || requestedId != _selectedRideId) return;
       final switched = _isSwitchingRide;
-      if (switched && _displayedRideId != null &&
-          ((result?['positions'] as List?) ?? const []).isEmpty) {
-        _abortRideSwitch();
+      final gone = result == null || result['session'] == null;
+      final empty = gone || ((result['positions'] as List?) ?? const []).isEmpty;
+      if (switched && !isInitialLoad && empty) {
+        _abortRideSwitch(gone: gone);
         return;
       }
-      if (result == null || result['session'] == null) {
-        setState(() { errorMessage = 'missing_code'; isLoading = false; isRefreshing = false; });
-        return;
+      // Le téléphone supprime les positions, puis la sortie : une sortie déjà
+      // affichée qui n'a plus de positions est en cours de suppression. Un code
+      // jamais chargé, lui, est inconnu : rien ne dit qu'il a existé.
+      if (gone ? _profileSlug != null || _loadedAt != null : empty && !isInitialLoad) {
+        return _showUnavailable(requestedId);
       }
+      if (gone) return _showError('missing_code');
       final session = Map<String, dynamic>.from(result['session'] as Map);
       final newStatus = session['status'] ?? 'unknown';
       if (switched && _displayedRideId != null) {
@@ -1414,7 +1499,7 @@ class _LivePageState extends State<LivePage> {
           .map((p) => Map<String, dynamic>.from(p as Map))
           .toList();
       if (parsedPositions.isEmpty) {
-        setState(() { errorMessage = 'Aucune position disponible'; isLoading = false; isRefreshing = false; });
+        _showError('no_position', retry: true);
         return;
       }
       // Heure de départ : `started_at` est posé par le téléphone, alors que le
@@ -1436,13 +1521,10 @@ class _LivePageState extends State<LivePage> {
       // lit `points` ou les stats de ride_json.
       List<Map<String, dynamic>> parsedCheckpoints = [];
       List<Map<String, dynamic>> parsedRideJsonPoints = [];
-      Map<String, dynamic>? parsedGuardian;
+      GuardianNotice? parsedGuardian;
       try {
         final rideJson = session['ride_json'] as Map<String, dynamic>?;
-        final rawGuardian = rideJson?['guardian'];
-        if (rawGuardian is Map) {
-          parsedGuardian = Map<String, dynamic>.from(rawGuardian);
-        }
+        parsedGuardian = GuardianNotice.parse(rideJson?['guardian']);
         final rawWaypoints = rideJson?['waypoints'] as List<dynamic>?;
         if (rawWaypoints != null) {
           parsedCheckpoints = rawWaypoints
@@ -1488,7 +1570,7 @@ class _LivePageState extends State<LivePage> {
             (at, LatLng((p['latitude'] as num).toDouble(), (p['longitude'] as num).toDouble())),
       ]);
       _rideJsonPoints = parsedRideJsonPoints;
-      _guardianAlert = parsedGuardian;
+      _guardianNotice = parsedGuardian;
       // Toujours recalculé, même quand ride_json fournit les totaux : c'est ce
       // parcours du tracé qui produit `_distanceMarks`, seule façon de situer un
       // point de passage dans la sortie (« au km 12,4 »). Le sauter laissait la
@@ -1515,6 +1597,7 @@ class _LivePageState extends State<LivePage> {
         latitude = (latestPosition['latitude'] as num).toDouble();
         longitude = (latestPosition['longitude'] as num).toDouble();
         lastUpdate = DateTime.tryParse(latestPosition['created_at']);
+        _loadedAt = DateTime.now();
         _batteryLevel = _latestBatteryLevel(parsedPositions);
         // Un chargement qui aboutit efface l'erreur précédente : le polling
         // continue de tourner derrière l'écran d'erreur, c'est lui qui remet
@@ -1525,14 +1608,13 @@ class _LivePageState extends State<LivePage> {
         isLoading = false;
         isRefreshing = false;
       });
-      if (switched) {
-        // La sortie précédente avait pu couper (ou lancer) le suivi périodique.
-        _startTicker();
-        startAutoRefresh();
-      }
       _checkStatusChange(newStatus);
       _updateDocumentMeta();
-      _stopPollingIfFinished();
+      _syncTimers();
+      // La barre des sorties annonce encore « En direct » : sans attendre la minute.
+      if (_isFinished && _history.liveId != null && _history.liveId == _displayedRideId) {
+        _checkLiveRide();
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (!_initialCameraDone) {
@@ -1546,7 +1628,7 @@ class _LivePageState extends State<LivePage> {
       }
     } catch (e) {
       if (!mounted || requestedId != _selectedRideId) return;
-      if (_isSwitchingRide && _displayedRideId != null) {
+      if (_isSwitchingRide && !isInitialLoad) {
         _abortRideSwitch();
         return;
       }
@@ -1565,7 +1647,7 @@ class _LivePageState extends State<LivePage> {
         }
         return;
       }
-      setState(() { errorMessage = 'system_error'; errorDetails = e.toString(); isLoading = false; isRefreshing = false; });
+      _showError('system_error', details: e.toString(), retry: true);
     }
   }
 
@@ -2006,44 +2088,12 @@ class _LivePageState extends State<LivePage> {
   /// En-tête desktop : le titre et la version, rien d'autre — tout l'état de la
   /// sortie vit dans le volet de droite. Le mobile a le sien (cf.
   /// _buildMobileTopOverlay).
-  /// Bandeau de l'ange gardien : rouge tant que l'alerte court (immobile sans
-  /// réponse), vert une fois levée par « Je vais bien ».
-  Widget _buildGuardianBanner() {
-    final g = _guardianAlert;
-    if (g == null) return const SizedBox.shrink();
-    String hhmm(Object? iso) {
-      final d = DateTime.tryParse(iso as String? ?? '');
-      return d == null ? '?' : DateFormat('HH:mm').format(d.toLocal());
-    }
-
-    final alerted = g['state'] == 'alerted';
-    final text = alerted
-        ? 'Alerte : immobile depuis ${hhmm(g['since'])} et aucune réponse '
-            'sur son téléphone. Essayez de l\'appeler.'
-        : 'Fausse alerte levée à ${hhmm(g['clearedAt'])} : tout va bien.';
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: alerted ? const Color(0xFFC62828) : const Color(0xFF2E7D32),
-        borderRadius: BorderRadius.circular(12),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 8)],
-      ),
-      child: Row(children: [
-        Icon(alerted ? Icons.warning_amber_rounded : Icons.check_circle_outline,
-            color: Colors.white, size: 22),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(text,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  height: 1.3)),
-        ),
-      ]),
-    );
-  }
+  Widget _buildGuardianBanner(GuardianNotice notice) => GuardianBanner(
+    notice: notice,
+    position: latitude == null || longitude == null ? null : LatLng(latitude!, longitude!),
+    positionAt: lastUpdate,
+    onOpenPosition: () => _showNavigationSheet(context),
+  );
 
   Widget _buildTopOverlay(double topPadding) {
     final compact = _isShortLandscape;
@@ -2090,14 +2140,20 @@ class _LivePageState extends State<LivePage> {
           ),
         ),
       ),
-      if (_guardianAlert != null)
-        Positioned(
-          top: topPadding + (compact ? 46 : 80),
-          left: compact ? _landscapeLeft + 58 : 24,
-          right: compact ? _panelWidth + _kLandscapeMargin * 2 : null,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: _buildGuardianBanner(),
+      if (_guardian case final notice?)
+        // Dans le flux, et non « Positioned » : il serait coupé à la hauteur du
+        // titre, et le cadrage de la carte ne lui laisserait pas sa place.
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+              compact ? _landscapeLeft + 58 : 24, topPadding + (compact ? 46 : 80),
+              _panelWidth + (compact ? _kLandscapeMargin * 2 : 48), 0),
+          child: Align(
+            alignment: Alignment.topLeft,
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: _buildGuardianBanner(notice),
+            ),
           ),
         ),
     ]);
@@ -2404,7 +2460,10 @@ class _LivePageState extends State<LivePage> {
             _buildRideNavigator(onToggleList: _showRideListSheet),
             const SizedBox(height: 8),
           ],
-          if (_guardianAlert != null) _buildGuardianBanner(),
+          if (_guardian case final notice?) ...[
+            _buildGuardianBanner(notice),
+            const SizedBox(height: 8),
+          ],
           _buildMobilePositionCard(),
         ]),
       ),
@@ -2460,13 +2519,14 @@ class _LivePageState extends State<LivePage> {
             Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: indicators),
           ]),
         ),
-        if (!_isFinished) ...[
+        // En alerte, le bandeau rouge porte déjà ce bouton.
+        if (!_isFinished && !_isAlerted) ...[
           Container(height: 1, color: Colors.white.withValues(alpha: 0.09)),
           _buildOpenPositionRow(),
         ],
         ]),
         if (!_isFinished)
-          const Positioned(top: 0, right: 0, child: LiveHelpButton()),
+          Positioned(top: 0, right: 0, child: LiveHelpButton(state: _liveState)),
       ]),
     );
   }
@@ -3037,25 +3097,35 @@ class _LivePageState extends State<LivePage> {
     } catch (_) {}
   }
 
+  String get _errorTitle => switch (errorMessage) {
+    'missing_code' => 'Lien de partage invalide',
+    'unknown_profile' => 'Lien inconnu',
+    'no_rides' => 'Aucune sortie pour le moment',
+    'no_position' => 'Aucune position disponible',
+    'unavailable' => RideUnavailable.title,
+    _ => 'Impossible de charger le ride',
+  };
+
   Widget _buildErrorScreen() {
+    if (errorMessage == 'unavailable') {
+      return RideUnavailable(history: _history, onSelect: _selectRide);
+    }
     final isMissingCode = errorMessage == 'missing_code';
-    final isNoPosition = errorMessage == 'Aucune position disponible';
+    final isNoPosition = errorMessage == 'no_position';
     final isSystemError = errorMessage == 'system_error';
     final isUnknownProfile = errorMessage == 'unknown_profile';
     final isNoRides = errorMessage == 'no_rides';
     final IconData icon = isMissingCode || isUnknownProfile ? Icons.link_off : isNoPosition ? Icons.location_off : Icons.cloud_off;
     final Color iconBg = isMissingCode ? const Color(0xFF2D2010) : isNoPosition ? const Color(0xFF1A2030) : const Color(0xFF2A1A1A);
     final Color iconColor = isMissingCode ? const Color(0xFFFACC15) : isNoPosition ? const Color(0xFF60A5FA) : const Color(0xFFF87171);
-    final String title = isUnknownProfile ? 'Lien inconnu'
-        : isNoRides ? 'Aucune sortie pour le moment'
-        : isMissingCode ? 'Lien de partage invalide' : isNoPosition ? 'Aucune position disponible' : 'Impossible de charger le ride';
+    final String title = _errorTitle;
     final String subtitle = isUnknownProfile
         ? 'Aucun suivi n\'est associé à ce lien. Vérifie l\'adresse, ou demande un nouveau lien à la personne qui te l\'a envoyé.'
         : isNoRides ? 'La prochaine sortie s\'affichera ici dès les premières positions reçues.'
         : isMissingCode
-        ? 'Ce lien ne contient pas de code de ride. Il a peut-être expiré, été mal copié, ou tu l\'as ouvert directement sans paramètre.'
+        ? 'Ce lien ne correspond à aucune sortie. Il a peut-être été mal copié, ou ouvert sans son code.'
         : isNoPosition ? 'Le ride existe mais aucune position GPS n\'a encore été enregistrée. Attends quelques secondes et rafraîchis la page.'
-        : 'Une erreur s\'est produite lors de la connexion au serveur. Vérifie ta connexion internet et réessaie.';
+        : 'Une erreur s\'est produite lors de la connexion au serveur. Vérifie ta connexion internet : la page réessaie toute seule.';
 
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Expanded(child: SingleChildScrollView(padding: const EdgeInsets.all(24), child: Column(crossAxisAlignment: CrossAxisAlignment.center, children: [
@@ -3859,8 +3929,9 @@ class _LivePageState extends State<LivePage> {
             ),
           ]),
           if (!_isFinished)
-            const Positioned(
-                top: 0, right: 0, child: LiveHelpButton(alignment: Alignment.topRight)),
+            Positioned(
+                top: 0, right: 0,
+                child: LiveHelpButton(state: _liveState, alignment: Alignment.topRight)),
         ]),
         // Sortie terminée : ni la batterie ni le signal n'ont plus d'intérêt.
         if (!_isFinished) ...[
