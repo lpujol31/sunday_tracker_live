@@ -16,6 +16,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'collapsible_panel.dart';
 import 'endpoint_markers.dart';
+import 'live_help.dart';
 import 'live_status.dart';
 import 'live_styles.dart';
 import 'map_fit.dart';
@@ -570,26 +571,9 @@ class _LivePageState extends State<LivePage> {
     });
   }
 
-  IconData getStatusIcon() => switch (_liveState) {
-    LiveState.moving || LiveState.inProgress => Icons.circle,
-    LiveState.stopped => Icons.stop_circle,
-    LiveState.paused => Icons.pause_circle,
-    LiveState.noNews => Icons.schedule,
-    LiveState.noSignal => Icons.signal_cellular_off,
-    LiveState.finished => Icons.check_circle,
-    LiveState.unknown => Icons.help,
-  };
+  IconData getStatusIcon() => liveStateIcon(_liveState);
 
-  Color getStatusColor() => switch (_liveState) {
-    // Violet : couleur du ride en cours (pastille « dernière position »).
-    LiveState.moving || LiveState.inProgress => const Color(0xFF8B5CF6),
-    LiveState.stopped => const Color(0xFFA8B3C4),
-    LiveState.paused => const Color(0xFFFACC15),
-    LiveState.noNews => const Color(0xFFFB923C),
-    LiveState.noSignal => const Color(0xFFEF4444),
-    LiveState.finished => const Color(0xFF4CAF50),
-    LiveState.unknown => Colors.grey,
-  };
+  Color getStatusColor() => liveStateColor(_liveState);
 
   String getStatusLabel() => switch (_liveState) {
     LiveState.moving => 'En mouvement',
@@ -2438,11 +2422,18 @@ class _LivePageState extends State<LivePage> {
       Icon(_isFinished ? Icons.sports_score_sharp : Icons.place, color: accent, size: 20),
       const SizedBox(width: 9),
       Expanded(
-        child: Text(
-          _positionTitle,
-          maxLines: 1, overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
+        // Sur un écran étroit, le texte rétrécit un peu plutôt que de perdre ses
+        // derniers mots, les plus utiles.
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            _positionTitle,
+            maxLines: 1,
+            style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
+        ),
       ),
+      if (!_isFinished) const SizedBox(width: 28), // place du « ? »
     ]);
     final indicators = <Widget>[
       _buildStatusPill(),
@@ -2455,7 +2446,8 @@ class _LivePageState extends State<LivePage> {
       radius: 18,
       opacity: 0.74,
       blur: true,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
+      child: Stack(children: [
+        Column(mainAxisSize: MainAxisSize.min, children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
           // L'heure du dernier point est l'information la plus utile de l'écran :
@@ -2472,6 +2464,9 @@ class _LivePageState extends State<LivePage> {
           Container(height: 1, color: Colors.white.withValues(alpha: 0.09)),
           _buildOpenPositionRow(),
         ],
+        ]),
+        if (!_isFinished)
+          const Positioned(top: 0, right: 0, child: LiveHelpButton()),
       ]),
     );
   }
@@ -3847,12 +3842,26 @@ class _LivePageState extends State<LivePage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          _positionTitle,
-          style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 10),
-        _buildStatusPill(large: true),
+        // Le « ? » est superposé : sa zone tactile n'écarte pas les lignes.
+        Stack(children: [
+          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: EdgeInsets.only(right: _isFinished ? 0 : 34),
+              child: Text(
+                _positionTitle,
+                style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: Align(alignment: Alignment.centerLeft, child: _buildStatusPill(large: true)),
+            ),
+          ]),
+          if (!_isFinished)
+            const Positioned(
+                top: 0, right: 0, child: LiveHelpButton(alignment: Alignment.topRight)),
+        ]),
         // Sortie terminée : ni la batterie ni le signal n'ont plus d'intérêt.
         if (!_isFinished) ...[
           const SizedBox(height: 10),
