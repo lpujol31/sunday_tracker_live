@@ -35,6 +35,8 @@ void main() {
     );
     expect(_titles(journal).sublist(1, 2), ['De nouveau connecté']);
     expect(_titles(journal).sublist(4), ['A confirmé que tout va bien', 'Alerte : aucune réponse']);
+    expect(journal[4].detail, 'Demandé à 11:00');
+    expect(journal.last.detail, isNull, reason: 'l\'alerte ne change pas');
     expect(journal.where((e) => e.tone == JournalTone.alert).length, 1);
     expect(journal.any((e) => '${e.detail}'.contains('SMS')), isFalse);
   });
@@ -46,6 +48,16 @@ void main() {
     expect(lastPositionRank(journal, DateTime(2027, 1, 1, 11, 29)), 0);
     expect(lastPositionRank(journal, DateTime(2027, 1, 1, 11, 40).toUtc()), 1);
     expect(lastPositionRank(journal, null), 1);
+  });
+
+  test('heure de la question sous la réponse, rien si elle manque', () {
+    String? detail(Map<String, dynamic> g) =>
+        liveJournalOf(checkpoints: const [], guardianLog: [g]).last.detail;
+    expect(detail({'state': 'cleared', 'askedAt': _utc(12, 0), 'alertedAt': _utc(12, 5),
+                   'clearedAt': _utc(12, 9)}), 'Demandé à 12:00');
+    expect(detail({'state': 'answered', 'answer': 'moved', 'askedAt': _utc(12, 0),
+                   'answeredAt': _utc(12, 2)}), 'Demandé à 12:00');
+    expect(detail({'state': 'answered', 'answer': 'ok', 'answeredAt': _utc(12, 2)}), isNull);
   });
 
   test('une pause pendant la question ne confirme rien', () {

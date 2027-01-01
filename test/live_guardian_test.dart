@@ -69,8 +69,10 @@ void main() {
 
   testWidgets('question en attente : ligne neutre', (tester) async {
     await _pump(tester, {'state': 'asking', 'askedAt': _ago(1).toIso8601String()});
-    expect(find.text('On lui a demandé si tout va bien'), findsOneWidget);
+    expect(find.textContaining(RegExp(r'^On lui a demandé si tout va bien à \d\d:59$')), findsOneWidget);
     expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+    await _pump(tester, {'state': 'asking'});
+    expect(find.text('On lui a demandé si tout va bien'), findsOneWidget);
   });
 
   test('l\'alerte tient même si le téléphone bouge, jusqu\'à la fin de la sortie', () {

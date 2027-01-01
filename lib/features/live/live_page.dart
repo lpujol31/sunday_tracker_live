@@ -2860,7 +2860,6 @@ class _LivePageState extends State<LivePage> {
       badge: Icon(LiveMetric.start.icon, color: Colors.white, size: 15),
       label: 'Départ',
       time: _formatHms(rideStartTime),
-      distance: null,
       isLast: isLast,
       onTap: () => _showEndpointInfo('start'),
     ));
@@ -2887,10 +2886,9 @@ class _LivePageState extends State<LivePage> {
                     fontWeight: FontWeight.w800, height: 1)),
               ),
         label: named ? entry.detail! : _journalTitle(entry),
-        detail: named ? null : entry.detail,
+        detail: _withDistance(named ? null : entry.detail,
+            number == null ? null : _distanceAtTime(entry.at)),
         time: _formatHms(entry.at),
-        // Sur un événement, une distance sans légende n'apprend rien.
-        distance: number == null ? null : _distanceAtTime(entry.at),
         isLast: isLast,
         onTap: cp == null || number == null ? null : () => _showCheckpointInfo(cp, number),
       ));
@@ -2905,9 +2903,9 @@ class _LivePageState extends State<LivePage> {
           color: Colors.white, size: 15),
         label: _isFinished ? 'Arrivée' : 'Dernière position',
         time: _formatHms(lastUpdate),
-        // Le dernier point ferme le tracé : sa distance est le total de la
-        // sortie, pas une valeur interpolée.
-        distance: _isFinished && _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
+        // L'arrivée ferme le tracé : sa distance est le total de la sortie, pas une
+        // valeur interpolée.
+        detail: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
         isLast: isLast,
         onTap: () => _showEndpointInfo('end'),
       ));
@@ -2920,6 +2918,16 @@ class _LivePageState extends State<LivePage> {
         rows[i](i == rows.length - 1),
       ],
     ]);
+  }
+
+  /// Commentaire d'une ligne du journal, distance depuis le départ comprise.
+  /// « parcourus » : sans légende, « 10 m » à côté d'une heure ne se comprend pas.
+  String? _withDistance(String? detail, double? meters) {
+    final parts = [
+      if (detail != null && detail.isNotEmpty) detail,
+      if (meters != null && meters > 0) '${_formatDistanceShort(meters)} parcourus',
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
   }
 
   String _journalTitle(JournalEntry entry) =>
@@ -2936,15 +2944,13 @@ class _LivePageState extends State<LivePage> {
   ];
 
   /// Une ligne de l'onglet mobile : pastille reliée à la suivante par le fil de
-  /// la chronologie, nom du point à gauche, heure et distance depuis le départ
-  /// alignées à droite.
+  /// la chronologie, nom du point et commentaire à gauche, heure à droite.
   Widget _buildMobileWaypointRow({
     required Color color,
     required Widget badge,
     required String label,
     String? detail,
     required String time,
-    required double? distance,
     required bool isLast,
     required VoidCallback? onTap,
   }) {
@@ -2994,15 +3000,8 @@ class _LivePageState extends State<LivePage> {
           const SizedBox(width: 10),
           Padding(
             padding: const EdgeInsets.fromLTRB(0, 2, 0, 14),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.end, mainAxisSize: MainAxisSize.min, children: [
-              Text(time,
-                style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
-              if (distance != null) ...[
-                const SizedBox(height: 2),
-                Text(_formatDistanceShort(distance),
-                  style: const TextStyle(color: Colors.white38, fontSize: 12.5, fontWeight: FontWeight.w500)),
-              ],
-            ]),
+            child: Text(time,
+              style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
           ),
         ]),
       ),
@@ -3546,7 +3545,6 @@ class _LivePageState extends State<LivePage> {
     String? comment,
     List<String> photoUrls = const [],
     int? number,
-    double? distance,
     required bool isLast,
     bool highlighted = false,
     WaypointKind kind = WaypointKind.memo,
@@ -3642,11 +3640,6 @@ class _LivePageState extends State<LivePage> {
                     ),
                     const SizedBox(width: 10),
                     Text(timeStr, style: const TextStyle(color: Colors.white38, fontSize: 11)),
-                    if (distance != null) ...[
-                      const SizedBox(width: 8),
-                      Text(_formatDistanceShort(distance),
-                        style: const TextStyle(color: Colors.white38, fontSize: 11)),
-                    ],
                   ]),
                   if (comment != null && comment.isNotEmpty) ...[
                     const SizedBox(height: 4),
@@ -3736,7 +3729,7 @@ class _LivePageState extends State<LivePage> {
           type: _isFinished ? 'end' : 'current',
           label: _isFinished ? 'Arrivée' : 'Dernière position',
           time: latestTime,
-          distance: _isFinished && _totalDistanceMeters > 0 ? _totalDistanceMeters : null,
+          comment: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
           isLast: ++idx == total,
           highlighted: endHighlighted,
         ),
@@ -3762,10 +3755,9 @@ class _LivePageState extends State<LivePage> {
           // La distinction ne dit rien à qui suit la sortie.
           type: 'checkpoint', label: _journalTitle(entry),
           time: entry.at, kind: waypointKindOf(cp),
-          comment: entry.detail,
+          comment: _withDistance(entry.detail, _distanceAtTime(entry.at)),
           photoUrls: (cp['photo_urls'] as List?)?.cast<String>() ?? const [],
           number: number,
-          distance: _distanceAtTime(entry.at),
           isLast: ++idx == total,
           highlighted: isHighlighted,
         ),

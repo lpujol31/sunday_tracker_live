@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:sunday_core/ride_journal.dart';
 
 export 'package:sunday_core/ride_journal.dart';
@@ -20,17 +21,39 @@ enum JournalFilter {
 }
 
 /// Journal destiné aux proches. Les listes absentes (anciennes sorties) valent
-/// vide.
+/// vide. La question disparaît dès qu'elle a une suite : son heure passe sous la
+/// ligne qui la clôt.
 List<JournalEntry> liveJournalOf({
   required List<Map<String, dynamic>> checkpoints,
   Object? guardianLog,
   Object? events,
-}) => buildRideJournal(
-  waypoints: checkpoints,
-  guardianLog: guardianLog is List ? guardianLog : null,
-  events: events is List ? events : null,
-  forFamily: true,
-);
+}) {
+  final log = guardianLog is List ? guardianLog : const [];
+  final askedAt = <DateTime, DateTime>{};
+  for (final g in log.whereType<Map>()) {
+    final asked = DateTime.tryParse('${g['askedAt']}');
+    final closed = DateTime.tryParse('${g['clearedAt'] ?? g['answeredAt']}');
+    if (asked != null && closed != null) askedAt[closed.toLocal()] = asked.toLocal();
+  }
+  return [
+    for (final e in buildRideJournal(
+      waypoints: checkpoints,
+      guardianLog: log,
+      events: events is List ? events : null,
+      forFamily: true,
+    ))
+      if (_closesQuestion(e.kind) && askedAt[e.at] != null)
+        JournalEntry(
+          at: e.at, kind: e.kind, title: e.title, tone: e.tone,
+          detail: 'Demandé à ${DateFormat('HH:mm').format(askedAt[e.at]!)}',
+        )
+      else
+        e,
+  ];
+}
+
+bool _closesQuestion(JournalKind kind) =>
+    kind == JournalKind.answered || kind == JournalKind.cleared || kind == JournalKind.moved;
 
 /// Rang de la dernière position dans [journal] pendant le direct : un événement
 /// peut lui être postérieur, le téléphone n'envoyant rien quand il est immobile.

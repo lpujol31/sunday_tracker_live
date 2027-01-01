@@ -98,7 +98,9 @@ class GuardianBanner extends StatelessWidget {
   Widget build(BuildContext context) => switch (notice.state) {
     GuardianState.alerted => _alert(),
     GuardianState.asking => _line(
-        Icons.help_outline, const Color(0xFFCBD5E1), 'On lui a demandé si tout va bien'),
+        Icons.help_outline, const Color(0xFFCBD5E1),
+        'On lui a demandé si tout va bien'
+        '${notice.at == null ? '' : ' à ${_hhmm(notice.at!)}'}'),
     GuardianState.ok => _line(Icons.check_circle_outline, const Color(0xFF86EFAC),
         'A confirmé que tout va bien à ${_hhmm(notice.at!)}'),
   };
