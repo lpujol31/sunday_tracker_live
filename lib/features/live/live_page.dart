@@ -21,6 +21,7 @@ import 'live_help.dart';
 import 'live_status.dart';
 import 'live_styles.dart';
 import 'map_fit.dart';
+import 'ride_log.dart';
 import 'ride_stats.dart';
 import 'ride_unavailable.dart';
 import 'shared_rides.dart';
@@ -371,6 +372,10 @@ class _LivePageState extends State<LivePage> {
       _history.liveId != null && _history.liveId != _selectedRideId;
 
   List<Map<String, dynamic>> _checkpoints = [];
+  List<JournalEntry> _journal = const [];
+  JournalFilter _journalFilter = JournalFilter.all;
+
+  Iterable<JournalEntry> get _shownJournal => _journal.where(_journalFilter.accepts);
   /// Onglet affiché par le volet desktop.
   _SidePanel _openPanel = _SidePanel.overview;
   /// Volet desktop replié contre le bord droit : la carte reprend toute la
@@ -1424,6 +1429,7 @@ class _LivePageState extends State<LivePage> {
     _cameraRetries = 0;
     _highlightedCheckpoint = null;
     _highlightedEndpoint = null;
+    _journalFilter = JournalFilter.all;
     try {
       final uri = Uri.parse(html.window.location.href);
       final params = Map<String, String>.from(uri.queryParameters)..remove(_rideParam);
@@ -1523,8 +1529,11 @@ class _LivePageState extends State<LivePage> {
       List<Map<String, dynamic>> parsedCheckpoints = [];
       List<Map<String, dynamic>> parsedRideJsonPoints = [];
       GuardianNotice? parsedGuardian;
+      Object? guardianLog, rideEvents;
       try {
         final rideJson = session['ride_json'] as Map<String, dynamic>?;
+        guardianLog = rideJson?['guardianLog'];
+        rideEvents = rideJson?['events'];
         parsedGuardian = GuardianNotice.parse(rideJson?['guardian'], DateTime.now());
         final rawWaypoints = rideJson?['waypoints'] as List<dynamic>?;
         if (rawWaypoints != null) {
@@ -1595,6 +1604,8 @@ class _LivePageState extends State<LivePage> {
       setState(() {
         tracePositions = parsedPositions;
         _checkpoints = parsedCheckpoints;
+        _journal = liveJournalOf(
+            checkpoints: parsedCheckpoints, guardianLog: guardianLog, events: rideEvents);
         latitude = (latestPosition['latitude'] as num).toDouble();
         longitude = (latestPosition['longitude'] as num).toDouble();
         lastUpdate = DateTime.tryParse(latestPosition['created_at']);
@@ -1919,7 +1930,7 @@ class _LivePageState extends State<LivePage> {
   static const double _kWaypointBadge = 30; // diamètre de la pastille numérotée
 
   /// Les pauses auto très courtes sont masquées sur la carte pour la
-  /// désencombrer ; elles restent dans le volet « Points de passage ».
+  /// désencombrer ; elles restent dans le volet « Journal ».
   bool _isCheckpointOnMap(Map cp) =>
       cp['lat'] != null && cp['lng'] != null && !isShortAutoPause(cp);
 
@@ -2708,7 +2719,7 @@ class _LivePageState extends State<LivePage> {
   Widget _buildMobileTabs() {
     final tabs = <(_SidePanel, String)>[
       (_SidePanel.overview, 'Aperçu'),
-      (_SidePanel.waypoints, 'Points de passage'),
+      (_SidePanel.waypoints, 'Journal'),
       if (_hasMobileStats) (_SidePanel.stats, "+ d'infos"),
     ];
     return Padding(
@@ -2828,8 +2839,8 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  /// Onglet « Points de passage » mobile : une liste compacte, un tap ouvre la
-  /// fiche du point. Les deux bouts de la trace y figurent aussi, comme dans le
+  /// Onglet « Journal » mobile : points de passage et événements, un tap sur un
+  /// point ouvre sa fiche. Les deux bouts de la trace y figurent aussi, comme dans le
   /// volet desktop.
   Widget _buildMobileWaypointList() {
     if (tracePositions.isEmpty) {
@@ -2854,30 +2865,32 @@ class _LivePageState extends State<LivePage> {
       onTap: () => _showEndpointInfo('start'),
     ));
 
-    for (final (i, cp) in _checkpoints.indexed) {
-      final kind = waypointKindOf(cp);
-      final dt = DateTime.tryParse(cp['created_at'] ?? '')?.toLocal();
-      final comment = (cp['comment'] as String?)?.trim() ?? '';
+    for (final entry in _shownJournal) {
+      final cp = entry.waypoint, number = entry.number;
+      // Un point porte son nom ; une pause, dont la nature ne dit rien au lecteur
+      // du live (bouton ou détection), s'appelle « Pause ».
+      final named = entry.isPoint && entry.detail != null;
       rows.add((isLast) => _buildMobileWaypointRow(
-        color: kind.color,
+        color: cp != null && number != null
+            ? waypointKindOf(cp).color : journalToneColor(entry.tone),
         // Numéro centré, plus l'étincelle quand le point a été posé par l'app :
         // même vocabulaire que les pins de carte et le volet desktop
         // (cf. waypointBadgeContent). 24 = diamètre intérieur de la pastille.
-        badge: waypointBadgeContent(
-          kind: kind, size: 24, color: Colors.white,
-          child: Text('${i + 1}',
-            style: TextStyle(
-              color: Colors.white, fontSize: i >= 9 ? 12 : 13,
-              fontWeight: FontWeight.w800, height: 1)),
-        ),
-        // Le nom du point suffit : son numéro est déjà dans la pastille, et sa
-        // nature (posé au doigt ou détecté par l'app) n'apprend rien au lecteur
-        // du live — d'où la disparition des puces « auto ».
-        label: comment.isNotEmpty ? comment : (kind.isPause ? 'Pause' : 'Point de passage'),
-        time: _formatHms(dt),
-        distance: _distanceAtTime(dt),
+        badge: cp == null || number == null
+            ? Icon(entry.icon, color: Colors.white, size: 15)
+            : waypointBadgeContent(
+                kind: waypointKindOf(cp), size: 24, color: Colors.white,
+                child: Text('$number',
+                  style: TextStyle(
+                    color: Colors.white, fontSize: number >= 10 ? 12 : 13,
+                    fontWeight: FontWeight.w800, height: 1)),
+              ),
+        label: named ? entry.detail! : _journalTitle(entry),
+        detail: named ? null : entry.detail,
+        time: _formatHms(entry.at),
+        distance: _distanceAtTime(entry.at),
         isLast: isLast,
-        onTap: () => _showCheckpointInfo(cp, i + 1),
+        onTap: cp == null || number == null ? null : () => _showCheckpointInfo(cp, number),
       ));
     }
 
@@ -2896,13 +2909,27 @@ class _LivePageState extends State<LivePage> {
       ));
     }
 
-    return Column(mainAxisSize: MainAxisSize.min, children: [
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      ..._buildJournalFilters(),
       for (var i = 0; i < rows.length; i++) ...[
         if (i > 0) Container(height: 1, color: Colors.white.withValues(alpha: 0.06)),
         rows[i](i == rows.length - 1),
       ],
     ]);
   }
+
+  String _journalTitle(JournalEntry entry) =>
+      entry.kind == JournalKind.pause ? 'Pause' : entry.title;
+
+  List<Widget> _buildJournalFilters() => [
+    if (JournalFilterBar.isUseful(_journal)) ...[
+      JournalFilterBar(
+        selected: _journalFilter,
+        onSelect: (f) => setState(() => _journalFilter = f),
+      ),
+      const SizedBox(height: 8),
+    ],
+  ];
 
   /// Une ligne de l'onglet mobile : pastille reliée à la suivante par le fil de
   /// la chronologie, nom du point à gauche, heure et distance depuis le départ
@@ -2911,10 +2938,11 @@ class _LivePageState extends State<LivePage> {
     required Color color,
     required Widget badge,
     required String label,
+    String? detail,
     required String time,
     required double? distance,
     required bool isLast,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -2949,9 +2977,14 @@ class _LivePageState extends State<LivePage> {
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(0, 4, 0, 14),
-              child: Text(label,
-                maxLines: 2, overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(label,
+                  maxLines: 2, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+                if (detail != null)
+                  Text(detail,
+                    style: const TextStyle(color: Colors.white60, fontSize: 12.5, height: 1.35)),
+              ]),
             ),
           ),
           const SizedBox(width: 10),
@@ -3289,7 +3322,7 @@ class _LivePageState extends State<LivePage> {
   /// Tap sur la pastille numérotée d'un point de passage sur la carte.
   /// - Smartphone : feuille modale glissante avec les infos du point (heure,
   ///   note, photos, coordonnées), calquée sur l'écran détail du ride mobile.
-  /// - Navigateur : ouvre simplement le volet « Points de passage » et fait
+  /// - Navigateur : ouvre simplement le volet « Journal » et fait
   ///   défiler jusqu'au point cliqué, mis en évidence.
   /// Tap sur la pastille Départ ou Arrivée de la carte : même comportement que
   /// pour un point de passage — le volet desktop surligne la ligne
@@ -3411,6 +3444,7 @@ class _LivePageState extends State<LivePage> {
     } else {
       setState(() {
         _highlightedCheckpoint = number - 1;
+        _journalFilter = JournalFilter.all; // le point ne doit pas être filtré
         _highlightedEndpoint = null;
         _openPanel = _SidePanel.waypoints;
         _panelCollapsed = false;
@@ -3502,6 +3536,7 @@ class _LivePageState extends State<LivePage> {
 
   Widget _buildTimelinePoint({
     required String type,
+    JournalEntry? event,
     required String label,
     DateTime? time,
     String? comment,
@@ -3526,6 +3561,10 @@ class _LivePageState extends State<LivePage> {
       case 'current':
         dotColor = const Color(0xFFD946EF);
         dotInner = const Icon(Icons.my_location, color: Colors.white, size: 12);
+        break;
+      case 'event':
+        dotColor = journalToneColor(event!.tone);
+        dotInner = Icon(event.icon, color: Colors.white, size: 13);
         break;
       default:
         // Bleu pour tous les points ; étincelle = détectée par l'app
@@ -3594,7 +3633,7 @@ class _LivePageState extends State<LivePage> {
                   Row(children: [
                     Expanded(
                       child: Text(label,
-                        maxLines: 1, overflow: TextOverflow.ellipsis,
+                        maxLines: event == null ? 1 : 2, overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700)),
                     ),
                     const SizedBox(width: 10),
@@ -3664,7 +3703,8 @@ class _LivePageState extends State<LivePage> {
     final latestPos = tracePositions.first;
     final latestTime = DateTime.tryParse(latestPos['created_at'] ?? '')?.toLocal();
     final hasEndPoint = tracePositions.length > 1 || _isFinished;
-    final total = 1 + _checkpoints.length + (hasEndPoint ? 1 : 0);
+    final shown = _shownJournal.toList();
+    final total = 1 + shown.length + (hasEndPoint ? 1 : 0);
     int idx = 0;
 
     final widgets = <Widget>[];
@@ -3681,21 +3721,29 @@ class _LivePageState extends State<LivePage> {
       ),
     ));
 
-    for (final (i, cp) in _checkpoints.indexed) {
-      final dt = DateTime.tryParse(cp['created_at'] ?? '')?.toLocal();
-      final isHighlighted = _highlightedCheckpoint == i;
-      final kind = waypointKindOf(cp);
+    for (final entry in shown) {
+      final cp = entry.waypoint, number = entry.number;
+      if (cp == null || number == null) {
+        widgets.add(_buildTimelinePoint(
+          type: 'event', event: entry, label: entry.title,
+          time: entry.at, comment: entry.detail,
+          distance: _distanceAtTime(entry.at),
+          isLast: ++idx == total,
+        ));
+        continue;
+      }
+      final isHighlighted = _highlightedCheckpoint == number - 1;
       widgets.add(KeyedSubtree(
         key: isHighlighted ? _highlightKey : null,
         child: _buildTimelinePoint(
           // Pause au bouton ou pause détectée par l'app : c'est une pause, point.
           // La distinction ne dit rien à qui suit la sortie.
-          type: 'checkpoint', label: kind.isPause ? 'Pause' : kind.label,
-          time: dt, kind: kind,
-          comment: cp['comment'] as String?,
+          type: 'checkpoint', label: _journalTitle(entry),
+          time: entry.at, kind: waypointKindOf(cp),
+          comment: entry.detail,
           photoUrls: (cp['photo_urls'] as List?)?.cast<String>() ?? const [],
-          number: i + 1,
-          distance: _distanceAtTime(dt),
+          number: number,
+          distance: _distanceAtTime(entry.at),
           isLast: ++idx == total,
           highlighted: isHighlighted,
         ),
@@ -3717,7 +3765,8 @@ class _LivePageState extends State<LivePage> {
       ));
     }
 
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: widgets);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min,
+        children: [..._buildJournalFilters(), ...widgets]);
   }
 
   /// Téléphone en paysage : marge des blocs, et bord gauche hors encoche.
@@ -3735,7 +3784,7 @@ class _LivePageState extends State<LivePage> {
   Widget _buildDesktopPanel() {
     final tabs = <(_SidePanel, String)>[
       (_SidePanel.overview, 'Aperçu'),
-      (_SidePanel.waypoints, 'Points de passage'),
+      (_SidePanel.waypoints, 'Journal'),
       if (!_stats.isEmpty) (_SidePanel.stats, '+ d\'infos'),
     ];
     // Le tracé peut perdre ses stats entre deux rafraîchissements : on ne laisse
