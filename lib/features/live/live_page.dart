@@ -286,8 +286,15 @@ class _LivePageState extends State<LivePage> {
   List<(DateTime, double)> _distanceMarks = const [];
 
   Timer? _tickerTimer;
-  /// Dernier état annoncé dans le titre de l'onglet du navigateur.
-  LiveState? _titledState;
+  /// Dernier texte annoncé dans le titre de l'onglet du navigateur.
+  String? _documentTitle;
+
+  /// `last_contact_at` : signe de vie du téléphone, même immobile. Null tant que
+  /// l'app mobile (ou la base) ne le fournit pas.
+  DateTime? _reportedContact;
+  /// Heures de pause et de reprise du direct.
+  List<DateTime> _pauseEvents = const [];
+  Standstill? _standstill;
 
   MapController mapController = MapController();
 
@@ -423,8 +430,20 @@ class _LivePageState extends State<LivePage> {
     super.dispose();
   }
 
-  LiveState get _liveState =>
-      liveStateOf(status: rideStatus, lastFix: lastUpdate, now: DateTime.now());
+  DateTime? get _lastContact => lastContactOf(
+      lastFix: lastUpdate, pauseEvents: _pauseEvents,
+      reported: _reportedContact, now: DateTime.now());
+
+  LiveState get _liveState => liveStateOf(
+      status: rideStatus, lastContact: _lastContact,
+      reportsContact: _reportedContact != null,
+      standstill: _standstill, now: DateTime.now());
+
+  SignalLevel get _signalLevel {
+    final contact = _lastContact;
+    return signalLevelOf(_liveState,
+        contact == null ? Duration.zero : DateTime.now().difference(contact));
+  }
 
   Duration get _positionAge =>
       lastUpdate == null ? Duration.zero : DateTime.now().difference(lastUpdate!);
@@ -436,11 +455,11 @@ class _LivePageState extends State<LivePage> {
           ? 'Arrivée à ${_formatHms(lastUpdate)}'
           : 'Dernière position ${positionAgeLabel(_positionAge)}';
 
-  /// À côté du statut, pendant le direct seulement : batterie et signal. Sans
-  /// signal, on dit ce qu'on ignore plutôt que de répéter le statut.
+  /// À côté du statut, pendant le direct seulement : batterie et signal. Quand on
+  /// ne peut pas juger du signal, on dit ce qu'on ignore.
   List<Widget> _buildLiveIndicators() => [
     if (_batteryLevel != null) _buildBatteryChip(_batteryLevel!, large: true),
-    if (_liveState == LiveState.noSignal)
+    if (_signalLevel == SignalLevel.undetermined)
       const Text('À l\'arrêt ou hors réseau',
           style: TextStyle(color: Colors.white70, fontSize: 13.5, fontWeight: FontWeight.w500))
     else
@@ -456,9 +475,13 @@ class _LivePageState extends State<LivePage> {
     final state = _liveState;
     final label = getStatusLabel();
     if (large || _isFinished) {
-      // Sur le jaune de la pause, le texte passe en sombre — le blanc y serait
+      // Sur les fonds clairs, le texte passe en sombre — le blanc y serait
       // illisible.
-      final onColor = state == LiveState.paused ? const Color(0xFF231705) : Colors.white;
+      final onColor = switch (state) {
+        LiveState.paused || LiveState.noNews => const Color(0xFF231705),
+        LiveState.stopped => const Color(0xFF0F172A),
+        _ => Colors.white,
+      };
       return Container(
         padding: large
             ? const EdgeInsets.symmetric(horizontal: 16, vertical: 11)
@@ -471,8 +494,8 @@ class _LivePageState extends State<LivePage> {
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(state == LiveState.moving || state == LiveState.inProgress ? Icons.directions_bike : icon, color: onColor, size: large ? 18 : 15),
           SizedBox(width: large ? 10 : 7),
-          Text(label,
-            style: TextStyle(color: onColor, fontSize: large ? 15 : 13.5, fontWeight: FontWeight.w700, letterSpacing: 0.1)),
+          Flexible(child: Text(label,
+            style: TextStyle(color: onColor, fontSize: large ? 15 : 13.5, fontWeight: FontWeight.w700, letterSpacing: 0.1))),
         ]),
       );
     }
@@ -488,8 +511,8 @@ class _LivePageState extends State<LivePage> {
         children: [
           Icon(icon, color: color, size: 14),
           const SizedBox(width: 6),
-          Text(label,
-              style: TextStyle(color: color, fontSize: 13.5, fontWeight: FontWeight.w700)),
+          Flexible(child: Text(label,
+              style: TextStyle(color: color, fontSize: 13.5, fontWeight: FontWeight.w700))),
         ],
       ),
     );
@@ -549,7 +572,9 @@ class _LivePageState extends State<LivePage> {
 
   IconData getStatusIcon() => switch (_liveState) {
     LiveState.moving || LiveState.inProgress => Icons.circle,
+    LiveState.stopped => Icons.stop_circle,
     LiveState.paused => Icons.pause_circle,
+    LiveState.noNews => Icons.schedule,
     LiveState.noSignal => Icons.signal_cellular_off,
     LiveState.finished => Icons.check_circle,
     LiveState.unknown => Icons.help,
@@ -558,7 +583,9 @@ class _LivePageState extends State<LivePage> {
   Color getStatusColor() => switch (_liveState) {
     // Violet : couleur du ride en cours (pastille « dernière position »).
     LiveState.moving || LiveState.inProgress => const Color(0xFF8B5CF6),
+    LiveState.stopped => const Color(0xFFA8B3C4),
     LiveState.paused => const Color(0xFFFACC15),
+    LiveState.noNews => const Color(0xFFFB923C),
     LiveState.noSignal => const Color(0xFFEF4444),
     LiveState.finished => const Color(0xFF4CAF50),
     LiveState.unknown => Colors.grey,
@@ -567,34 +594,40 @@ class _LivePageState extends State<LivePage> {
   String getStatusLabel() => switch (_liveState) {
     LiveState.moving => 'En mouvement',
     LiveState.inProgress => 'Ride en cours',
+    LiveState.stopped => 'À l\'arrêt depuis '
+        '${durationLabel(DateTime.now().difference(_standstill!.since))}',
     LiveState.paused => 'Ride en pause',
+    LiveState.noNews => 'Pas de nouvelle position depuis '
+        // Espaces insécables : « 12 min » ne se coupe pas en fin de ligne.
+        '${durationLabel(_positionAge).replaceAll(' ', '\u00A0')}',
     LiveState.noSignal => 'Plus de signal',
     LiveState.finished => 'Ride terminé',
     LiveState.unknown => 'Statut du ride indisponible',
   };
 
-  Color _getSignalColor() {
-    if (_isFinished || lastUpdate == null) return const Color(0xFF4ADE80);
-    final age = _positionAge;
-    if (age < kMovingWithin) return const Color(0xFF4ADE80);
-    if (age < kSignalLostAfter) return const Color(0xFFFACC15);
-    return const Color(0xFFF87171);
-  }
+  Color _getSignalColor() => switch (_signalLevel) {
+    SignalLevel.good => const Color(0xFF4ADE80),
+    SignalLevel.weak => const Color(0xFFFACC15),
+    SignalLevel.lost => const Color(0xFFF87171),
+    SignalLevel.undetermined => Colors.white70,
+  };
 
-  String _getSignalLabel() {
-    if (_isFinished || lastUpdate == null) return 'Signal reçu';
-    final age = _positionAge;
-    if (age < kMovingWithin) return 'Signal reçu';
-    if (age < kSignalLostAfter) return 'Signal faible';
-    return 'Signal perdu';
-  }
+  String _getSignalLabel() => switch (_signalLevel) {
+    SignalLevel.good => 'Signal reçu',
+    SignalLevel.weak => 'Signal faible',
+    SignalLevel.lost => 'Signal perdu',
+    SignalLevel.undetermined => 'À l\'arrêt ou hors réseau',
+  };
 
   /// [large] : version desktop du volet — barres de réseau plutôt qu'une simple
   /// pastille, à la taille des autres lignes de l'aperçu.
   Widget _buildSignalIndicator({bool large = false}) {
     final color = _getSignalColor();
     return Tooltip(
-      message: '< 2 min : Signal reçu\n2–5 min : Signal faible\n> 5 min : Signal perdu',
+      message: 'Dernier contact avec le téléphone\n'
+          '< ${kSignalWeakAfter.inMinutes} min : Signal reçu\n'
+          '${kSignalWeakAfter.inMinutes}–${kSignalLostAfter.inMinutes} min : Signal faible\n'
+          '> ${kSignalLostAfter.inMinutes} min : Signal perdu',
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -711,9 +744,8 @@ class _LivePageState extends State<LivePage> {
   /// signal frais, et un dernier segment assez long (au repos le GPS gigote de
   /// quelques mètres, ce qui ferait tourner la flèche dans le vide).
   double? get _markerHeading {
-    if (rideStatus != 'in_progress') return null;
-    // Même seuil que l'indicateur de signal (« Signal reçu » < 2 min) : au-delà
-    // le cap décrit un passé trop lointain pour être affirmé. Un seuil plus
+    if (_liveState != LiveState.moving) return null;
+    // Même seuil que « En mouvement » : au-delà le cap décrit un passé trop lointain pour être affirmé. Un seuil plus
     // serré rendait la flèche clignotante — le live n'interroge la base que
     // toutes les 30 s, une position en retard suffisait à l'éteindre.
     if (lastUpdate == null ||
@@ -1184,39 +1216,61 @@ class _LivePageState extends State<LivePage> {
   }
 
   void _updateDocumentMeta() {
-    final state = _liveState;
-    if (state == _titledState) return;
-    _titledState = state;
+    final label = getStatusLabel();
+    if (label == _documentTitle) return;
+    _documentTitle = label;
     try {
-      final icon = switch (state) {
+      final icon = switch (_liveState) {
         LiveState.finished => '🟢',
         LiveState.moving || LiveState.inProgress => '🔵',
         LiveState.paused => '🟡',
+        LiveState.noNews => '🟠',
         LiveState.noSignal => '🔴',
-        LiveState.unknown => '⚪',
+        LiveState.stopped || LiveState.unknown => '⚪',
       };
-      html.document.title = '$icon ${getStatusLabel()}';
+      html.document.title = '$icon $label';
     } catch (_) {}
   }
 
-  /// [lastFix] : dernière position reçue avec ce statut. Trop ancienne, elle ne
-  /// permet pas d'annoncer une pause (cf. [LiveState.noSignal]).
-  void _checkStatusChange(String newStatus, DateTime? lastFix) {
-    final stale = newStatus == 'paused' &&
-        liveStateOf(status: newStatus, lastFix: lastFix, now: DateTime.now()) != LiveState.paused;
+  /// Annonce un changement de statut, une fois les nouvelles données en place.
+  /// Pas d'annonce sans contact récent : elle contredirait le statut affiché.
+  void _checkStatusChange(String newStatus) {
+    final stale = _liveState == LiveState.noSignal || _liveState == LiveState.noNews;
     if (_previousRideStatus != null && _previousRideStatus != newStatus && !stale) {
-      final label = newStatus == 'in_progress' ? 'Le ride a repris ▶'
-          : newStatus == 'paused' ? 'Le ride est en pause ⏸'
-          : newStatus == 'finished' ? 'Le ride est terminé ✓'
+      final label = newStatus == 'in_progress' ? 'Le ride a repris'
+          : newStatus == 'paused' ? 'Le ride est en pause'
+          : newStatus == 'finished' ? 'Le ride est terminé'
           : 'Statut mis à jour';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(label),
-        backgroundColor: getStatusColor(),
+        content: Text(label, style: TextStyle(
+            color: newStatus == 'paused' ? const Color(0xFF231705) : Colors.white,
+            fontWeight: FontWeight.w600)),
+        backgroundColor: switch (newStatus) {
+          'in_progress' || 'finished' => const Color(0xFF2E7D32),
+          'paused' => const Color(0xFFFACC15),
+          _ => const Color(0xFF334155),
+        },
         behavior: SnackBarBehavior.floating,
+        margin: _statusMessageMargin(),
         duration: const Duration(seconds: 4),
       ));
     }
     _previousRideStatus = newStatus;
+  }
+
+  /// Place du message de statut, à l'écart des boutons de la carte : en bas du
+  /// panneau sur mobile (les boutons sont au-dessus), à droite des boutons et
+  /// au-dessus de la légende sinon.
+  EdgeInsets _statusMessageMargin() {
+    final controls = _blockRect(_desktopControlsKey);
+    if (_isMobileLayout || controls == null) {
+      return const EdgeInsets.fromLTRB(16, 0, 16, 14);
+    }
+    const maxWidth = 300.0;
+    final width = MediaQuery.sizeOf(context).width;
+    final left = controls.right + 12;
+    return EdgeInsets.only(
+        left: left, right: math.max(12, width - left - maxWidth), bottom: 46);
   }
 
   /// Dernier niveau de batterie connu (positions triées du plus récent au plus
@@ -1371,8 +1425,6 @@ class _LivePageState extends State<LivePage> {
       } else {
         _displayedRideId = _selectedRideId;
       }
-      final latest = (result['positions'] as List?)?.firstOrNull as Map?;
-      _checkStatusChange(newStatus, DateTime.tryParse('${latest?['created_at']}'));
       rideStatus = newStatus;
       final parsedPositions = ((result['positions'] as List?) ?? [])
           .map((p) => Map<String, dynamic>.from(p as Map))
@@ -1437,6 +1489,20 @@ class _LivePageState extends State<LivePage> {
         _altitudeOffsetMeters =
             (rideJson?['altitudeOffsetMeters'] as num?)?.toDouble();
       } catch (_) {}
+      // Colonne de la session, donc absente de la réponse tant qu'elle n'existe
+      // pas en base.
+      _reportedContact = DateTime.tryParse('${session['last_contact_at']}');
+      _pauseEvents = [
+        for (final cp in parsedCheckpoints)
+          if (waypointKindOf(cp) != WaypointKind.memo)
+            for (final at in [cp['created_at'], cp['resumedAt']])
+              ?DateTime.tryParse('$at'),
+      ];
+      _standstill = newStatus == 'finished' ? null : standstillOf([
+        for (final p in parsedPositions)
+          if (DateTime.tryParse('${p['created_at']}') case final at?)
+            (at, LatLng((p['latitude'] as num).toDouble(), (p['longitude'] as num).toDouble())),
+      ]);
       _rideJsonPoints = parsedRideJsonPoints;
       _guardianAlert = parsedGuardian;
       // Toujours recalculé, même quand ride_json fournit les totaux : c'est ce
@@ -1480,6 +1546,7 @@ class _LivePageState extends State<LivePage> {
         _startTicker();
         startAutoRefresh();
       }
+      _checkStatusChange(newStatus);
       _updateDocumentMeta();
       _stopPollingIfFinished();
       WidgetsBinding.instance.addPostFrameCallback((_) {
