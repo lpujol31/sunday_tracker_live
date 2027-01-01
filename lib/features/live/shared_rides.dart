@@ -178,6 +178,10 @@ class RideNavigatorBar extends StatelessWidget {
   final SharedHistory history;
   final String? selectedId;
 
+  /// Le chrono du téléphone retire les pauses : à préciser quand la durée totale,
+  /// affichée plus bas, n'est pas la même.
+  final bool withoutPauses;
+
   /// Sortie demandée mais pas encore chargée : un indicateur le signale.
   final bool loading;
   final bool listOpen;
@@ -190,6 +194,7 @@ class RideNavigatorBar extends StatelessWidget {
     required this.selectedId,
     required this.onSelect,
     required this.onToggleList,
+    this.withoutPauses = false,
     this.loading = false,
     this.listOpen = false,
   });
@@ -209,9 +214,13 @@ class RideNavigatorBar extends StatelessWidget {
   Widget _subtitle(SharedRide ride) {
     const style = TextStyle(color: Colors.white60, fontSize: 12, fontWeight: FontWeight.w500);
     final name = ride.displayName;
-    final stats = ride.statsLabel;
+    final stats = '${ride.statsLabel}'
+        '${withoutPauses && ride.duration != null ? ' hors pauses' : ''}';
     return LayoutBuilder(
-      builder: (_, box) => Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+      // Petit téléphone : la précision prend la place du nom, sans se tronquer.
+      builder: (_, box) => withoutPauses && box.maxWidth < 200
+          ? FittedBox(fit: BoxFit.scaleDown, child: Text(stats, maxLines: 1, style: style))
+          : Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         if (name != null)
           Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: style)),
         if (stats.isNotEmpty)

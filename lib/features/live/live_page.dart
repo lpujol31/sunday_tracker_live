@@ -307,6 +307,10 @@ class _LivePageState extends State<LivePage> {
   /// Heures de pause et de reprise du direct.
   List<DateTime> _pauseEvents = const [];
   Standstill? _standstill;
+  /// Immobilité affichée, la même dans le statut et dans l'alerte.
+  DateTime? _stillSince;
+  /// Heure d'arrivée d'une sortie terminée, cf. [rideEndOf]. Null en direct.
+  DateTime? _rideEnd;
   /// Dernier chargement réussi : au-delà de quelques minutes, c'est la page qui
   /// est en retard, pas forcément le téléphone.
   DateTime? _loadedAt;
@@ -472,7 +476,7 @@ class _LivePageState extends State<LivePage> {
   String get _positionTitle => rideStatus == 'unknown' || lastUpdate == null
       ? 'Position inconnue'
       : _isFinished
-          ? 'Arrivée à ${_formatHms(lastUpdate)}'
+          ? 'Arrivée à ${_formatHms(_rideEnd)}'
           : 'Dernière position ${positionAgeLabel(_positionAge)}';
 
   /// À côté du statut, pendant le direct seulement : batterie et signal. Quand on
@@ -544,14 +548,22 @@ class _LivePageState extends State<LivePage> {
   /// à ne pas confondre avec `_rideDuration`, le chrono de l'app, qui retire les
   /// pauses mais compte les arrêts courts.
   /// Sortie en cours : jusqu'à maintenant (le ticker d'une seconde la fait
-  /// avancer) ; sortie terminée : jusqu'au dernier point reçu, c.-à-d. l'arrivée.
+  /// avancer) ; sortie terminée : jusqu'à l'arrivée.
   Duration? get _elapsedSinceStart {
     final start = rideStartTime;
     if (start == null) return null;
-    final end = _isFinished ? lastUpdate : DateTime.now();
+    final end = _isFinished ? _rideEnd : DateTime.now();
     if (end == null) return null;
     final elapsed = end.difference(start);
     return elapsed.isNegative ? Duration.zero : elapsed;
+  }
+
+  /// La barre des sorties affiche le chrono, sans les pauses : à préciser dès
+  /// qu'il s'écarte de la durée totale.
+  bool get _headerOmitsPauses {
+    final elapsed = _elapsedSinceStart;
+    return _isFinished && elapsed != null && _displayedRideId == _selectedRideId &&
+        elapsed - _rideDuration >= const Duration(minutes: 1);
   }
 
   void startAutoRefresh() {
@@ -643,11 +655,17 @@ class _LivePageState extends State<LivePage> {
 
   Color getStatusColor() => liveStateColor(_liveState);
 
+  Duration get _stillFor {
+    final since = _stillSince;
+    final d = since == null ? Duration.zero : DateTime.now().difference(since);
+    return d.isNegative ? Duration.zero : d;
+  }
+
   String getStatusLabel() => switch (_liveState) {
     LiveState.moving => 'En mouvement',
     LiveState.inProgress => 'Ride en cours',
     LiveState.stopped => 'À l\'arrêt depuis '
-        '${durationLabel(DateTime.now().difference(_standstill!.since))}',
+        '${durationLabel(_stillFor)}',
     LiveState.paused => 'Ride en pause',
     LiveState.noNews => 'Pas de nouvelle position depuis '
         // Espaces insécables : « 12 min » ne se coupe pas en fin de ligne.
@@ -1579,6 +1597,25 @@ class _LivePageState extends State<LivePage> {
           if (DateTime.tryParse('${p['created_at']}') case final at?)
             (at, LatLng((p['latitude'] as num).toDouble(), (p['longitude'] as num).toDouble())),
       ]);
+      _stillSince = stillSinceOf(
+        standstill: _standstill,
+        resumes: [
+          for (final cp in parsedCheckpoints)
+            if (waypointKindOf(cp) != WaypointKind.memo) ?DateTime.tryParse('${cp['resumedAt']}'),
+        ],
+        now: DateTime.now(),
+      );
+      final journal = liveJournalOf(
+          checkpoints: parsedCheckpoints, guardianLog: guardianLog, events: rideEvents);
+      final rideData = session['ride_json'];
+      _rideEnd = newStatus != 'finished' ? null : rideEndOf(
+        start: rideStartTime,
+        rideJson: rideData is Map ? rideData : null,
+        events: [
+          ?DateTime.tryParse('${parsedPositions.first['created_at']}'),
+          for (final e in journal) e.at,
+        ],
+      );
       _rideJsonPoints = parsedRideJsonPoints;
       _guardianNotice = parsedGuardian;
       // Toujours recalculé, même quand ride_json fournit les totaux : c'est ce
@@ -1604,8 +1641,7 @@ class _LivePageState extends State<LivePage> {
       setState(() {
         tracePositions = parsedPositions;
         _checkpoints = parsedCheckpoints;
-        _journal = liveJournalOf(
-            checkpoints: parsedCheckpoints, guardianLog: guardianLog, events: rideEvents);
+        _journal = journal;
         latitude = (latestPosition['latitude'] as num).toDouble();
         longitude = (latestPosition['longitude'] as num).toDouble();
         lastUpdate = DateTime.tryParse(latestPosition['created_at']);
@@ -2104,6 +2140,7 @@ class _LivePageState extends State<LivePage> {
     notice: notice,
     position: latitude == null || longitude == null ? null : LatLng(latitude!, longitude!),
     positionAt: lastUpdate,
+    stillSince: _stillSince,
     onOpenPosition: () => _showNavigationSheet(context),
   );
 
@@ -2902,7 +2939,7 @@ class _LivePageState extends State<LivePage> {
         badge: Icon(_isFinished ? LiveMetric.arrival.icon : Icons.my_location,
           color: Colors.white, size: 15),
         label: _isFinished ? 'Arrivée' : 'Dernière position',
-        time: _formatHms(lastUpdate),
+        time: _formatHms(_isFinished ? _rideEnd : lastUpdate),
         // L'arrivée ferme le tracé : sa distance est le total de la sortie, pas une
         // valeur interpolée.
         detail: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
@@ -3372,7 +3409,7 @@ class _LivePageState extends State<LivePage> {
   /// à la seconde, coordonnées.
   Widget _buildEndpointDetail(String which) {
     final isStart = which == 'start';
-    final dt = isStart ? rideStartTime : lastUpdate;
+    final dt = isStart ? rideStartTime : _isFinished ? _rideEnd : lastUpdate;
     final color = isStart
         ? LiveMetric.start.color
         : _isFinished ? LiveMetric.arrival.color : const Color(0xFFD946EF);
@@ -3728,7 +3765,7 @@ class _LivePageState extends State<LivePage> {
         child: _buildTimelinePoint(
           type: _isFinished ? 'end' : 'current',
           label: _isFinished ? 'Arrivée' : 'Dernière position',
-          time: latestTime,
+          time: _isFinished ? _rideEnd?.toLocal() : latestTime,
           comment: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
           isLast: ++idx == total,
           highlighted: endHighlighted,
@@ -4088,6 +4125,7 @@ class _LivePageState extends State<LivePage> {
       RideNavigatorBar(
         history: _history,
         selectedId: _selectedRideId,
+        withoutPauses: _headerOmitsPauses,
         loading: _isSwitchingRide,
         listOpen: listOpen,
         onSelect: _selectRide,

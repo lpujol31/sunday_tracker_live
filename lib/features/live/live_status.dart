@@ -102,6 +102,45 @@ Standstill? standstillOf(List<(DateTime, LatLng)> fixes) {
   return (since: since, hasMoved: false);
 }
 
+/// Depuis quand la personne est immobile, telle qu'affichée partout (statut et
+/// alerte). Une reprise de pause relance le décompte, comme sur le téléphone.
+/// [resumes] : heures de reprise ; une heure dans le futur est ignorée, cf.
+/// [lastContactOf].
+DateTime? stillSinceOf({
+  required Standstill? standstill,
+  required Iterable<DateTime> resumes,
+  required DateTime now,
+}) {
+  if (standstill == null) return null;
+  final limit = now.add(kClockTolerance);
+  return resumes
+      .where((at) => !at.isAfter(limit))
+      .fold<DateTime>(standstill.since, (a, b) => b.isAfter(a) ? b : a);
+}
+
+/// Heure de fin d'une sortie terminée : `endTime` si le téléphone l'envoie, sinon
+/// départ + chrono + pauses, le calcul que fait le téléphone lui-même. Jamais
+/// avant le dernier événement connu : sans ces durées, c'est lui qui fait foi.
+///
+/// `safety_sessions.ended_at` n'est pas utilisé : il date l'enregistrement, et il
+/// est décalé d'une à deux heures sur les anciennes sorties.
+DateTime? rideEndOf({
+  required DateTime? start,
+  required Map? rideJson,
+  required Iterable<DateTime> events,
+}) {
+  final active = rideJson?['durationSeconds'], paused = rideJson?['pausedSeconds'];
+  final measured = DateTime.tryParse('${rideJson?['endTime']}') ??
+      (start == null || active is! num
+          ? null
+          : start.add(Duration(seconds: (active + (paused is num ? paused : 0)).round())));
+  DateTime? end = measured;
+  for (final at in events) {
+    if (end == null || at.isAfter(end)) end = at;
+  }
+  return end;
+}
+
 /// [status] : colonne `safety_sessions.status`. [lastContact] : cf.
 /// [lastContactOf]. [reportsContact] : `last_contact_at` est renseigné.
 /// [loadedAt] : dernier chargement réussi de la page.

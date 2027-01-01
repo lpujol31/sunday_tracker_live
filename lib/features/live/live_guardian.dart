@@ -61,6 +61,15 @@ class GuardianNotice {
     };
   }
 
+  /// Immobilité à afficher dans l'alerte : [shown], celle du statut, pour que la
+  /// page ne donne jamais deux valeurs. Null si la personne a bougé depuis
+  /// l'alerte ; l'heure du téléphone à défaut de position.
+  DateTime? stillSinceWith(DateTime? shown) {
+    final alertedAt = at;
+    if (shown == null) return stillSince;
+    return alertedAt != null && shown.isAfter(alertedAt) ? null : shown;
+  }
+
   /// L'alerte tient jusqu'à une réponse positive ou la fin de la sortie, même si
   /// le téléphone bouge ou ne répond plus. La réponse positive s'efface au
   /// déplacement suivant.
@@ -81,6 +90,9 @@ class GuardianBanner extends StatelessWidget {
   final GuardianNotice notice;
   final LatLng? position;
   final DateTime? positionAt;
+
+  /// Cf. [stillSinceOf].
+  final DateTime? stillSince;
   final VoidCallback onOpenPosition;
 
   const GuardianBanner({
@@ -88,6 +100,7 @@ class GuardianBanner extends StatelessWidget {
     required this.notice,
     required this.position,
     required this.positionAt,
+    required this.stillSince,
     required this.onOpenPosition,
   });
 
@@ -123,7 +136,7 @@ class GuardianBanner extends StatelessWidget {
   );
 
   Widget _alert() {
-    final at = notice.at, since = notice.stillSince, here = position, hereAt = positionAt;
+    final at = notice.at, since = notice.stillSinceWith(stillSince), here = position, hereAt = positionAt;
     return Container(
       padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
       decoration: BoxDecoration(

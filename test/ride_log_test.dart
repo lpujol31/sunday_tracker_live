@@ -36,7 +36,7 @@ void main() {
     expect(_titles(journal).sublist(1, 2), ['De nouveau connecté']);
     expect(_titles(journal).sublist(4), ['A confirmé que tout va bien', 'Alerte : aucune réponse']);
     expect(journal[4].detail, 'Demandé à 11:00');
-    expect(journal.last.detail, isNull, reason: 'l\'alerte ne change pas');
+    expect(journal.last.detail, 'Demandé à 12:00');
     expect(journal.where((e) => e.tone == JournalTone.alert).length, 1);
     expect(journal.any((e) => '${e.detail}'.contains('SMS')), isFalse);
   });

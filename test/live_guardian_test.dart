@@ -15,13 +15,15 @@ Map<String, dynamic> _clear() =>
     {..._alert(), 'state': 'cleared', 'clearedAt': _ago(2).toIso8601String()};
 Standstill _still(int minutes) => (since: _ago(minutes), hasMoved: true);
 
-Future<void> _pump(WidgetTester tester, Map<String, dynamic> raw, {VoidCallback? onOpen}) =>
+Future<void> _pump(WidgetTester tester, Map<String, dynamic> raw,
+        {VoidCallback? onOpen, DateTime? stillSince}) =>
     tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: GuardianBanner(
           notice: GuardianNotice.parse(raw, _t)!,
           position: const LatLng(42.9, 1.6),
           positionAt: _ago(20),
+          stillSince: stillSince,
           onOpenPosition: onOpen ?? () {},
         ),
       ),
