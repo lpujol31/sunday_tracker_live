@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'ride_notes.dart';
+
 /// Une sortie de l'historique partagé, telle que listée par la RPC
 /// `get_shared_rides` : de quoi la nommer et la choisir, sans son tracé.
 class SharedRide {
@@ -35,14 +37,7 @@ class SharedRide {
     );
   }
 
-  IconData get icon => switch (practice) {
-        'vtt' => Icons.directions_bike,
-        'enduro' => Icons.two_wheeler,
-        'route' => Icons.pedal_bike,
-        'marche' => Icons.directions_walk,
-        'running' => Icons.directions_run,
-        _ => Icons.explore_outlined,
-      };
+  IconData get icon => practiceIcon(practice);
 
   /// « Dim. 27 déc. 2026 »
   String get dateLabel {

@@ -22,6 +22,8 @@ import 'live_status.dart';
 import 'live_styles.dart';
 import 'map_fit.dart';
 import 'ride_log.dart';
+import 'ride_notes.dart';
+import 'ride_photos.dart';
 import 'ride_stats.dart';
 import 'ride_unavailable.dart';
 import 'shared_rides.dart';
@@ -311,6 +313,13 @@ class _LivePageState extends State<LivePage> {
   DateTime? _stillSince;
   /// Heure d'arrivée d'une sortie terminée, cf. [rideEndOf]. Null en direct.
   DateTime? _rideEnd;
+  RideNotes _notes = const RideNotes();
+  /// Photos posées sur le départ et l'arrivée.
+  List<String> _startPhotos = const [], _endPhotos = const [];
+  /// Pratique à afficher, ou null : celle de la sortie, sinon celle de la liste.
+  String? get _practice => [
+    _notes.practice, _history.byId(_displayedRideId)?.practice,
+  ].where((p) => practiceLabel(p) != null).firstOrNull;
   /// Dernier chargement réussi : au-delà de quelques minutes, c'est la page qui
   /// est en retard, pas forcément le téléphone.
   DateTime? _loadedAt;
@@ -1567,7 +1576,7 @@ class _LivePageState extends State<LivePage> {
                     // Photos uploadées sur le bucket public `waypoint-photos` : on ne
                     // garde que les URL distantes (les chemins 'local' pointent vers
                     // le téléphone et sont inaccessibles depuis le web).
-                    'photo_urls': _waypointPhotoUrls(w['photos']),
+                    'photo_urls': photoUrlsOf(w),
                     'lat': w['lat'],
                     'lng': w['lng'],
                     // Nature du point (mémorisé / pause / pause auto) : écrite
@@ -1616,6 +1625,9 @@ class _LivePageState extends State<LivePage> {
           for (final e in journal) e.at,
         ],
       );
+      _notes = RideNotes.of(details: result['details'], rideJson: rideData);
+      _startPhotos = photoUrlsOf(rideData is Map ? rideData['startPoint'] : null);
+      _endPhotos = photoUrlsOf(rideData is Map ? rideData['endPoint'] : null);
       _rideJsonPoints = parsedRideJsonPoints;
       _guardianNotice = parsedGuardian;
       // Toujours recalculé, même quand ride_json fournit les totaux : c'est ce
@@ -2541,6 +2553,11 @@ class _LivePageState extends State<LivePage> {
             style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
         ),
       ),
+      if (_practice case final practice?) ...[
+        const SizedBox(width: 8),
+        PracticeTag(practice,
+            iconOnly: !_isFinished && MediaQuery.sizeOf(context).width < 360),
+      ],
       if (!_isFinished) const SizedBox(width: 28), // place du « ? »
     ]);
     final indicators = <Widget>[
@@ -2896,6 +2913,8 @@ class _LivePageState extends State<LivePage> {
       color: LiveMetric.start.color,
       badge: Icon(LiveMetric.start.icon, color: Colors.white, size: 15),
       label: 'Départ',
+      note: _notes.ride,
+      detail: _notes.start,
       time: _formatHms(rideStartTime),
       isLast: isLast,
       onTap: () => _showEndpointInfo('start'),
@@ -2942,7 +2961,7 @@ class _LivePageState extends State<LivePage> {
         time: _formatHms(_isFinished ? _rideEnd : lastUpdate),
         // L'arrivée ferme le tracé : sa distance est le total de la sortie, pas une
         // valeur interpolée.
-        detail: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
+        detail: _withDistance(_notes.end, _isFinished ? _totalDistanceMeters : null),
         isLast: isLast,
         onTap: () => _showEndpointInfo('end'),
       ));
@@ -2986,6 +3005,7 @@ class _LivePageState extends State<LivePage> {
     required Color color,
     required Widget badge,
     required String label,
+    String? note,
     String? detail,
     required String time,
     required bool isLast,
@@ -3028,6 +3048,7 @@ class _LivePageState extends State<LivePage> {
                 Text(label,
                   maxLines: 2, overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+                if (note != null) RideNoteText(note),
                 if (detail != null)
                   Text(detail,
                     style: const TextStyle(color: Colors.white60, fontSize: 12.5, height: 1.35)),
@@ -3270,22 +3291,6 @@ class _LivePageState extends State<LivePage> {
   // ── Waypoints ─────────────────────────────────────────────────────────────
 
 
-  /// Extrait les URL publiques Supabase des photos d'un waypoint.
-  /// Format mobile : `List<{'local': <chemin téléphone>, 'url': <http public>}>`.
-  /// On ignore 'local' (inaccessible depuis le web) et les entrées legacy String
-  /// (ancien format = simple chemin local, jamais uploadé).
-  List<String> _waypointPhotoUrls(dynamic photos) {
-    if (photos is! List) return const [];
-    final urls = <String>[];
-    for (final p in photos) {
-      if (p is Map) {
-        final u = p['url'];
-        if (u is String && u.isNotEmpty) urls.add(u);
-      }
-    }
-    return urls;
-  }
-
   /// Visionneuse plein écran d'une galerie de photos (swipe entre les photos +
   /// pinch-to-zoom). Ouverte au tap sur une vignette de waypoint.
   void _openPhotoGallery(List<String> urls, int initialIndex) {
@@ -3374,6 +3379,7 @@ class _LivePageState extends State<LivePage> {
       showModalBottomSheet(
         context: context,
         backgroundColor: const Color(0xFF18181B),
+        isScrollControlled: true,
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
         ),
@@ -3420,6 +3426,7 @@ class _LivePageState extends State<LivePage> {
     // Le départ est le premier point de la trace, l'autre bout le dernier.
     final points = tracePoints;
     final at = points.isEmpty ? null : (isStart ? points.first : points.last);
+    final photos = isStart ? _startPhotos : _endPhotos;
 
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
@@ -3437,6 +3444,10 @@ class _LivePageState extends State<LivePage> {
       ]),
       const SizedBox(height: 12),
       Text(_formatLongDateFr(dt), style: const TextStyle(fontSize: 15, color: Colors.white70, height: 1.4)),
+      if (photos.isNotEmpty) ...[
+        const SizedBox(height: 16),
+        PhotoStrip(urls: photos, size: 100, onOpen: (i) => _openPhotoGallery(photos, i)),
+      ],
       if (at != null) ...[
         const SizedBox(height: 16),
         Text('Lat ${at.latitude.toStringAsFixed(6)}  ·  Long ${at.longitude.toStringAsFixed(6)}',
@@ -3534,37 +3545,7 @@ class _LivePageState extends State<LivePage> {
         const Text('Aucune note', style: TextStyle(fontSize: 15, color: Colors.white38, fontStyle: FontStyle.italic)),
       if (photoUrls.isNotEmpty) ...[
         const SizedBox(height: 16),
-        SizedBox(
-          height: 100,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: photoUrls.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 8),
-            itemBuilder: (_, i) => GestureDetector(
-              onTap: () => _openPhotoGallery(photoUrls, i),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.network(
-                  photoUrls[i], height: 100, width: 100, fit: BoxFit.cover,
-                  loadingBuilder: (ctx, child, progress) => progress == null
-                      ? child
-                      : Container(
-                          width: 100, height: 100,
-                          color: const Color(0xFF2A2A2A),
-                          alignment: Alignment.center,
-                          child: const SizedBox(width: 18, height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white38)),
-                        ),
-                  errorBuilder: (ctx, error, stack) => Container(
-                    width: 100, height: 100,
-                    color: const Color(0xFF2A2A2A),
-                    child: const Icon(Icons.broken_image, color: Colors.white24, size: 22),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        PhotoStrip(urls: photoUrls, size: 100, onOpen: (i) => _openPhotoGallery(photoUrls, i)),
       ],
       if (lat != null && lng != null) ...[
         const SizedBox(height: 16),
@@ -3579,6 +3560,7 @@ class _LivePageState extends State<LivePage> {
     JournalEntry? event,
     required String label,
     DateTime? time,
+    String? note,
     String? comment,
     List<String> photoUrls = const [],
     int? number,
@@ -3678,43 +3660,17 @@ class _LivePageState extends State<LivePage> {
                     const SizedBox(width: 10),
                     Text(timeStr, style: const TextStyle(color: Colors.white38, fontSize: 11)),
                   ]),
+                  if (note != null) ...[
+                    const SizedBox(height: 4),
+                    RideNoteText(note),
+                  ],
                   if (comment != null && comment.isNotEmpty) ...[
                     const SizedBox(height: 4),
                     Text(comment, style: const TextStyle(color: Colors.white60, fontSize: 12, height: 1.4)),
                   ],
                   if (photoUrls.isNotEmpty) ...[
                     const SizedBox(height: 8),
-                    SizedBox(
-                      height: 80,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: photoUrls.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 6),
-                        itemBuilder: (_, i) => GestureDetector(
-                          onTap: () => _openPhotoGallery(photoUrls, i),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.network(
-                              photoUrls[i], height: 80, width: 80, fit: BoxFit.cover,
-                              loadingBuilder: (ctx, child, progress) => progress == null
-                                  ? child
-                                  : Container(
-                                      width: 80, height: 80,
-                                      color: const Color(0xFF2A2A2A),
-                                      alignment: Alignment.center,
-                                      child: const SizedBox(width: 16, height: 16,
-                                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white38)),
-                                    ),
-                              errorBuilder: (context, error, stack) => Container(
-                                width: 80, height: 80,
-                                color: const Color(0xFF2A2A2A),
-                                child: const Icon(Icons.broken_image, color: Colors.white24, size: 20),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
+                    PhotoStrip(urls: photoUrls, size: 80, onOpen: (i) => _openPhotoGallery(photoUrls, i)),
                   ],
                 ],
                 ),
@@ -3750,6 +3706,7 @@ class _LivePageState extends State<LivePage> {
       key: startHighlighted ? _highlightKey : null,
       child: _buildTimelinePoint(
         type: 'start', label: 'Départ', time: rideStartTime?.toLocal(),
+        note: _notes.ride, comment: _notes.start, photoUrls: _startPhotos,
         isLast: ++idx == total,
         highlighted: startHighlighted,
       ),
@@ -3766,7 +3723,8 @@ class _LivePageState extends State<LivePage> {
           type: _isFinished ? 'end' : 'current',
           label: _isFinished ? 'Arrivée' : 'Dernière position',
           time: _isFinished ? _rideEnd?.toLocal() : latestTime,
-          comment: _withDistance(null, _isFinished ? _totalDistanceMeters : null),
+          comment: _withDistance(_notes.end, _isFinished ? _totalDistanceMeters : null),
+          photoUrls: _endPhotos,
           isLast: ++idx == total,
           highlighted: endHighlighted,
         ),
@@ -3910,15 +3868,25 @@ class _LivePageState extends State<LivePage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
-                  child: Text(label,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: active ? Colors.white : Colors.white54,
-                        fontSize: compact ? 13 : 14.5,
-                        // Graisse constante : une graisse variable changerait la
-                        // largeur du libellé et ferait danser les onglets.
-                        fontWeight: FontWeight.w600,
-                      )),
+                  child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    Text(label,
+                        style: TextStyle(
+                          color: active ? Colors.white : Colors.white54,
+                          fontSize: compact ? 13 : 14.5,
+                          // Graisse constante : une graisse variable changerait la
+                          // largeur du libellé et ferait danser les onglets.
+                          fontWeight: FontWeight.w600,
+                        )),
+                    if (panel == _SidePanel.waypoints && _notes.hasNote)
+                      Semantics(
+                        label: 'contient une note',
+                        child: Container(
+                          width: 7, height: 7,
+                          margin: const EdgeInsets.only(left: 6),
+                          decoration: const BoxDecoration(color: kNoteColor, shape: BoxShape.circle),
+                        ),
+                      ),
+                  ]),
                 ),
                 Container(
                   height: 3,
@@ -4005,10 +3973,22 @@ class _LivePageState extends State<LivePage> {
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Padding(
               padding: EdgeInsets.only(right: _isFinished ? 0 : 34),
-              child: Text(
-                _positionTitle,
-                style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
-              ),
+              child: Row(children: [
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _positionTitle,
+                      style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
+                if (_practice case final practice?) ...[
+                  const SizedBox(width: 8),
+                  PracticeTag(practice),
+                ],
+              ]),
             ),
             const SizedBox(height: 10),
             SizedBox(
