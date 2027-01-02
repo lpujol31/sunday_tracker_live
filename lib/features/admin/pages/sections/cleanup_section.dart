@@ -5,6 +5,7 @@ import 'package:intl/intl.dart'; // DateFormat utilisé dans _exportCsv et _fmtD
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../../core/auth/auth_service.dart';
 import '../../../../core/theme/admin_theme.dart';
+import 'photo_cleanup.dart';
 
 // Message unique : sans is_admin(), la RLS renvoie des tableaux vides et chaque
 // panneau conclurait « rien à nettoyer » alors qu'il ne voit simplement rien.
@@ -39,6 +40,19 @@ Future<List<Map<String, dynamic>>> _fetchAllPages(
   return all;
 }
 
+/// Photos citées par au moins une sortie ou un suivi, tous comptes confondus.
+/// Toute erreur remonte : sans cette liste complète, rien ne doit être effacé.
+Future<Set<String>> _photosInUse(SupabaseClient supabase) async {
+  const columns = 'waypoints:ride_json->waypoints, startPoint:ride_json->startPoint, '
+      'endPoint:ride_json->endPoint';
+  // Ordre imposé : sans lui, deux pages peuvent se recouvrir et oublier des lignes.
+  final rides = await _fetchAllPages((f, t) => supabase
+      .from('rides').select(columns).order('user_id').order('started_at').range(f, t));
+  final sessions = await _fetchAllPages((f, t) =>
+      supabase.from('safety_sessions').select(columns).order('id').range(f, t));
+  return referencedPhotoNames([rides, sessions]);
+}
+
 class CleanupSection extends StatefulWidget {
   const CleanupSection({super.key});
   @override
@@ -48,11 +62,6 @@ class CleanupSection extends StatefulWidget {
 class _CleanupSectionState extends State<CleanupSection> {
   // Bucket Supabase Storage qui héberge les photos de waypoint (miroir du mobile).
   static const String _kWaypointBucket = 'waypoint-photos';
-
-  // Réplique exacte de la sanitisation mobile (_sanitize dans photo_sync_service) :
-  // le dossier d'un ride est `$userId/${sanitize(startTime)}`. Doit rester
-  // identique, sinon on ne retrouve pas les dossiers.
-  String _sanitizeRideId(String s) => s.replaceAll(RegExp(r'[^A-Za-z0-9]'), '_');
 
   // Seuils configurables (remplacent les constantes en dur)
   int _thresholdInProgressHours = 48;
@@ -82,9 +91,9 @@ class _CleanupSectionState extends State<CleanupSection> {
   // Ces rides seront RÉPARÉS (safetySessionId mis à null), pas supprimés.
   final List<String> _orphanRideSessionIds = [];
 
-  // Fichiers Storage orphelins : dossiers `waypoint-photos/$user/$ride` qui ne
-  // correspondent à aucune ligne `rides` (typiquement une sortie supprimée
-  // hors-ligne dont seul le nettoyage réseau a échoué). Chemins d'objets complets.
+  // Fichiers Storage orphelins : photos qu'aucune sortie ne cite (typiquement une
+  // sortie supprimée hors-ligne dont seul le nettoyage réseau a échoué). Chemins
+  // d'objets complets. Règle : isOrphanPhoto.
   int _orphanStorageFiles = 0;
   double _orphanStorageMb = 0;
   final List<String> _orphanStoragePaths = [];
@@ -226,8 +235,6 @@ class _CleanupSectionState extends State<CleanupSection> {
       final allGhosts = [...ghostInProgressList, ...ghostPausedList];
 
       // 4. Rides avec safetySessionId inexistant dans safety_sessions.
-      //    On récupère aussi user_id/started_at : nécessaires pour retrouver le
-      //    dossier Storage (étape 5) et pour la réparation lors de la purge.
       final allRidesJson = await _fetchAllPages((f, t) =>
           supabase.from('rides').select('ride_json, user_id, started_at').range(f, t));
       final rideSessionRefs = allRidesJson
@@ -242,17 +249,8 @@ class _CleanupSectionState extends State<CleanupSection> {
         deadRideSessionIds.addAll(rideSessionRefs.where((ref) => !existingIds.contains(ref)));
       }
 
-      // 5. Fichiers Storage orphelins. On construit l'ensemble des dossiers
-      //    légitimes `$user/${sanitize(started_at)}`, puis on balaie le bucket :
-      //    tout dossier absent de cet ensemble n'appartient à aucune sortie.
-      final validFolderKeys = <String>{};
-      for (final r in allRidesJson) {
-        final uid = r['user_id'] as String?;
-        final startedAt = r['started_at'] as String?;
-        if (uid != null && startedAt != null) {
-          validFolderKeys.add('$uid/${_sanitizeRideId(startedAt)}');
-        }
-      }
+      // 5. Fichiers Storage orphelins : ceux qu'aucune sortie ne cite.
+      final photosInUse = await _photosInUse(supabase);
       final orphanStoragePaths = <String>[];
       double orphanStorageBytes = 0;
       try {
@@ -265,10 +263,13 @@ class _CleanupSectionState extends State<CleanupSection> {
           for (final rf in rideFolders) {
             if (rf.metadata != null) continue; // fichier, pas un dossier de ride
             final folderKey = '$userId/${rf.name}';
-            if (validFolderKeys.contains(folderKey)) continue; // rattaché à un ride → on garde
             final files = await storage.list(path: folderKey);
             for (final f in files) {
               if (f.metadata == null) continue; // sous-dossier inattendu → ignore
+              if (!isOrphanPhoto(
+                  name: f.name, createdAt: f.createdAt, referenced: photosInUse, now: now)) {
+                continue;
+              }
               orphanStoragePaths.add('$folderKey/${f.name}');
               final size = f.metadata?['size'];
               if (size is num) orphanStorageBytes += size.toDouble();
@@ -406,16 +407,20 @@ class _CleanupSectionState extends State<CleanupSection> {
         totalDeleted += (deleted as List).length;
       }
 
-      // ÉTAPE 4 — Supprimer les fichiers Storage orphelins (dossiers sans ride).
+      // ÉTAPE 4 — Supprimer les fichiers Storage orphelins (cités par aucune sortie).
+      // Revérifié ici : une sortie a pu être synchronisée depuis l'analyse.
       // Best-effort, par lots (l'API remove accepte une liste de chemins).
       int deletedStorageFiles = 0;
       if (_orphanStoragePaths.isNotEmpty) {
         try {
           final storage = supabase.storage.from(_kWaypointBucket);
+          final inUse = await _photosInUse(supabase);
+          final paths =
+              _orphanStoragePaths.where((p) => !inUse.contains(photoNameOf(p))).toList();
           const chunk = 100;
-          for (var i = 0; i < _orphanStoragePaths.length; i += chunk) {
-            final end = (i + chunk < _orphanStoragePaths.length) ? i + chunk : _orphanStoragePaths.length;
-            final slice = _orphanStoragePaths.sublist(i, end);
+          for (var i = 0; i < paths.length; i += chunk) {
+            final end = (i + chunk < paths.length) ? i + chunk : paths.length;
+            final slice = paths.sublist(i, end);
             await storage.remove(slice);
             deletedStorageFiles += slice.length;
           }
@@ -671,9 +676,9 @@ class _CleanupSectionState extends State<CleanupSection> {
             Expanded(child: _MetricCard(
               label: 'Photos Storage orphelines',
               value: '$_orphanStorageFiles',
-              sub: _orphanStorageMb < 0.1 ? 'dossier sans ride' : '~${_orphanStorageMb.toStringAsFixed(1)} Mo · sans ride',
+              sub: _orphanStorageMb < 0.1 ? 'citées par aucune sortie' : '~${_orphanStorageMb.toStringAsFixed(1)} Mo · sans sortie',
               valueColor: AdminColors.danger,
-              tooltip: 'Fichiers du bucket $_kWaypointBucket rangés\nsous \$user/\$ride mais dont aucune ligne rides\nne correspond (ex. sortie supprimée hors-ligne).\nCes fichiers seront supprimés du Storage.',
+              tooltip: 'Fichiers du bucket $_kWaypointBucket qu\'aucune\nsortie ne cite, tous comptes confondus\n(ex. sortie supprimée hors-ligne).\nCelles de moins de ${kPhotoGrace.inDays} jours sont gardées.\nCes fichiers seront supprimés du Storage.',
             )),
             const SizedBox(width: 10),
             Expanded(child: _MetricCard(
@@ -1302,11 +1307,14 @@ class _IdentitiesPurgePanelState extends State<_IdentitiesPurgePanel> {
         try {
           final storage = supabase.storage.from(_kWaypointBucket);
           final rideFolders = await storage.list(path: uid);
+          // Une sortie reprise par un autre compte garde l'adresse d'origine de
+          // ses photos : celles-là restent.
+          final inUse = await _photosInUse(supabase);
           for (final rf in rideFolders) {
             if (rf.metadata != null) continue; // fichier au niveau racine → ignore
             final files = await storage.list(path: '$uid/${rf.name}');
             final paths = files
-                .where((f) => f.metadata != null)
+                .where((f) => f.metadata != null && !inUse.contains(photoNameOf(f.name)))
                 .map((f) => '$uid/${rf.name}/${f.name}')
                 .toList();
             if (paths.isNotEmpty) await storage.remove(paths);
